@@ -101,7 +101,7 @@ class PlaylistDownloadService:
 
         # Create client if needed
         if client is None:
-            client = YTMusicClient(cookies_path=cookies_path)
+            client = YTMusicClient(config=config.api, cookies_path=cookies_path)
 
         # Create services
         self._extractor = extractor or MetadataExtractorService(

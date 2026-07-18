@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from yubal import (
+    APIConfig,
     AudioCodec,
     CancellationError,
     CancelToken,
@@ -277,6 +278,18 @@ class SyncService:
     download_ugc: bool = False
     cache_path: Path | None = None
     audio_quality: int = 0
+    ytdlp_sleep_requests_seconds: float = 0.0
+    ytdlp_sleep_interval_seconds: float = 0.0
+    ytdlp_max_sleep_interval_seconds: float = 0.0
+    ytdlp_max_retries: int = 3
+    ytdlp_retry_backoff_base_seconds: float = 1.0
+    ytdlp_retry_backoff_max_seconds: float = 30.0
+    ytmusicapi_sleep_min_seconds: float = 0.0
+    ytmusicapi_sleep_max_seconds: float = 0.0
+    ytmusicapi_request_timeout_seconds: float = 30.0
+    ytmusicapi_max_retries: int = 3
+    ytmusicapi_retry_backoff_base_seconds: float = 1.0
+    ytmusicapi_retry_backoff_max_seconds: float = 30.0
     _codec: AudioCodec = field(init=False)
 
     def __post_init__(self) -> None:
@@ -321,6 +334,24 @@ class SyncService:
             download_ugc=self.download_ugc,
             cache_path=self.cache_path,
             audio_quality=self.audio_quality,
+            ytdlp_sleep_requests_seconds=self.ytdlp_sleep_requests_seconds,
+            ytdlp_sleep_interval_seconds=self.ytdlp_sleep_interval_seconds,
+            ytdlp_max_sleep_interval_seconds=self.ytdlp_max_sleep_interval_seconds,
+            ytdlp_max_retries=self.ytdlp_max_retries,
+            ytdlp_retry_backoff_base_seconds=self.ytdlp_retry_backoff_base_seconds,
+            ytdlp_retry_backoff_max_seconds=self.ytdlp_retry_backoff_max_seconds,
+            ytmusicapi_sleep_min_seconds=self.ytmusicapi_sleep_min_seconds,
+            ytmusicapi_sleep_max_seconds=self.ytmusicapi_sleep_max_seconds,
+            ytmusicapi_request_timeout_seconds=(
+                self.ytmusicapi_request_timeout_seconds
+            ),
+            ytmusicapi_max_retries=self.ytmusicapi_max_retries,
+            ytmusicapi_retry_backoff_base_seconds=(
+                self.ytmusicapi_retry_backoff_base_seconds
+            ),
+            ytmusicapi_retry_backoff_max_seconds=(
+                self.ytmusicapi_retry_backoff_max_seconds
+            ),
         )
         return workflow.execute()
 
@@ -353,6 +384,18 @@ class _SyncWorkflow:
     download_ugc: bool
     cache_path: Path | None
     audio_quality: int
+    ytdlp_sleep_requests_seconds: float
+    ytdlp_sleep_interval_seconds: float
+    ytdlp_max_sleep_interval_seconds: float
+    ytdlp_max_retries: int
+    ytdlp_retry_backoff_base_seconds: float
+    ytdlp_retry_backoff_max_seconds: float
+    ytmusicapi_sleep_min_seconds: float
+    ytmusicapi_sleep_max_seconds: float
+    ytmusicapi_request_timeout_seconds: float
+    ytmusicapi_max_retries: int
+    ytmusicapi_retry_backoff_base_seconds: float
+    ytmusicapi_retry_backoff_max_seconds: float
 
     # Workflow state
     content_info: ContentInfo | None = field(default=None, init=False)
@@ -403,12 +446,26 @@ class _SyncWorkflow:
                 ytmusic_lyrics_fallback=self.ytmusic_lyrics_fallback,
                 ascii_filenames=self.ascii_filenames,
                 download_ugc=self.download_ugc,
+                request_sleep_seconds=self.ytdlp_sleep_requests_seconds,
+                download_sleep_min_seconds=self.ytdlp_sleep_interval_seconds,
+                download_sleep_max_seconds=self.ytdlp_max_sleep_interval_seconds,
+                max_retries=self.ytdlp_max_retries,
+                retry_backoff_base_seconds=self.ytdlp_retry_backoff_base_seconds,
+                retry_backoff_max_seconds=self.ytdlp_retry_backoff_max_seconds,
             ),
             generate_m3u=True,
             save_cover=True,
             max_items=self.max_items,
             apply_replaygain=self.apply_replaygain,
             cache_path=self.cache_path,
+            api=APIConfig(
+                request_sleep_min_seconds=self.ytmusicapi_sleep_min_seconds,
+                request_sleep_max_seconds=self.ytmusicapi_sleep_max_seconds,
+                request_timeout_seconds=self.ytmusicapi_request_timeout_seconds,
+                max_retries=self.ytmusicapi_max_retries,
+                retry_backoff_base_seconds=(self.ytmusicapi_retry_backoff_base_seconds),
+                retry_backoff_max_seconds=(self.ytmusicapi_retry_backoff_max_seconds),
+            ),
         )
         return create_playlist_downloader(config, cookies_path=self.cookies_path)
 

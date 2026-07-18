@@ -1,11 +1,17 @@
 """YouTube Music API client wrapper."""
 
 import logging
+import random
+import threading
+import time
 from collections import OrderedDict
 from collections.abc import Mapping
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Protocol, cast
 
+import requests
 from ytmusicapi import YTMusic
 from ytmusicapi.auth.types import AuthType
 from ytmusicapi.exceptions import YTMusicError, YTMusicServerError, YTMusicUserError
@@ -33,6 +39,82 @@ _ALBUM_CACHE_SIZE = 128
 # response, so we substitute a sensible default.
 _LIKED_MUSIC_ID = "LM"
 _LIKED_MUSIC_TITLE = "Liked Music"
+
+
+class _PacedSession(requests.Session):
+    """Session that paces read requests and backs off on 429/5xx responses."""
+
+    def __init__(self, config: APIConfig) -> None:
+        super().__init__()
+        self._sleep_min = max(0.0, config.request_sleep_min_seconds)
+        self._sleep_max = max(self._sleep_min, config.request_sleep_max_seconds)
+        self._request_timeout = max(0.1, config.request_timeout_seconds)
+        self._max_retries = max(0, config.max_retries)
+        self._backoff_base = max(0.0, config.retry_backoff_base_seconds)
+        self._backoff_max = max(self._backoff_base, config.retry_backoff_max_seconds)
+        self._request_lock = threading.Lock()
+
+    def request(self, method: str, url: str, **kwargs: Any) -> requests.Response:
+        # YTMusicClient only performs reads. Serializing them here prevents two
+        # callers from bypassing the configured inter-request delay.
+        with self._request_lock:
+            for attempt in range(self._max_retries + 1):
+                if self._sleep_max > 0:
+                    time.sleep(random.uniform(self._sleep_min, self._sleep_max))
+
+                kwargs.setdefault("timeout", self._request_timeout)
+                try:
+                    response = super().request(method, url, **kwargs)
+                except requests.RequestException as error:
+                    if attempt >= self._max_retries:
+                        raise
+                    delay = self._retry_delay(attempt)
+                    logger.warning(
+                        "YouTube Music API request failed; retrying in %.1fs: %s",
+                        delay,
+                        error,
+                    )
+                    time.sleep(delay)
+                    continue
+
+                if response.status_code != 429 and response.status_code < 500:
+                    return response
+                if attempt >= self._max_retries:
+                    return response
+
+                retry_after = self._retry_after_seconds(
+                    response.headers.get("Retry-After")
+                )
+                delay = max(retry_after, self._retry_delay(attempt))
+                logger.warning(
+                    "YouTube Music API returned HTTP %d; retrying in %.1fs",
+                    response.status_code,
+                    delay,
+                )
+                response.close()
+                time.sleep(delay)
+
+        raise AssertionError("unreachable")
+
+    def _retry_delay(self, attempt: int) -> float:
+        backoff = min(self._backoff_base * (2**attempt), self._backoff_max)
+        jittered = random.uniform(backoff * 0.8, backoff * 1.2)
+        return min(jittered, self._backoff_max)
+
+    @staticmethod
+    def _retry_after_seconds(value: str | None) -> float:
+        if not value:
+            return 0.0
+        try:
+            return max(0.0, float(value))
+        except ValueError:
+            try:
+                retry_at = parsedate_to_datetime(value)
+                if retry_at.tzinfo is None:
+                    retry_at = retry_at.replace(tzinfo=UTC)
+                return max(0.0, (retry_at - datetime.now(UTC)).total_seconds())
+            except (TypeError, ValueError):
+                return 0.0
 
 
 class YTMusicProtocol(Protocol):
@@ -92,11 +174,11 @@ class YTMusicClient:
             cookies_path: Optional path to cookies.txt for authentication.
                          If provided and valid, enables authenticated requests.
         """
+        self._config = config or APIConfig()
         if ytmusic:
             self._ytm = ytmusic
         else:
             self._ytm = self._create_ytmusic(cookies_path)
-        self._config = config or APIConfig()
         # LRU cache for albums with size limit
         self._album_cache: OrderedDict[str, Album] = OrderedDict()
 
@@ -109,16 +191,17 @@ class YTMusicClient:
         Returns:
             Configured YTMusic instance.
         """
+        session = _PacedSession(self._config)
         if cookies_path:
             auth = cookies_to_ytmusic_auth(cookies_path)
             if auth:
                 logger.info("Using cookies for ytmusicapi requests")
-                return YTMusic(auth=auth)
+                return YTMusic(auth=auth, requests_session=session)
             logger.info("No valid cookies for ytmusicapi requests (missing SAPISID)")
-            return YTMusic()
+            return YTMusic(requests_session=session)
 
         logger.info("No cookies configured for ytmusicapi requests")
-        return YTMusic()
+        return YTMusic(requests_session=session)
 
     def get_playlist(self, playlist_id: str) -> Playlist:
         """Fetch a playlist by ID.

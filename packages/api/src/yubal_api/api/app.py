@@ -26,7 +26,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.responses import HTMLResponse, Response
 from starlette.staticfiles import StaticFiles
 from starlette.types import Scope
-from yubal import cleanup_part_files
+from yubal import APIConfig, cleanup_part_files
 
 from yubal_api.api.container import Services
 from yubal_api.api.exceptions import register_exception_handlers
@@ -155,7 +155,18 @@ def create_services(repository: SubscriptionRepository) -> Services:
 
     # Create subscription service
     cookies_path = settings.cookies_file if settings.cookies_file.exists() else None
-    playlist_info = PlaylistInfoService(cookies_path=cookies_path)
+    api_config = APIConfig(
+        request_sleep_min_seconds=settings.ytmusicapi_sleep_min_seconds,
+        request_sleep_max_seconds=settings.ytmusicapi_sleep_max_seconds,
+        request_timeout_seconds=settings.ytmusicapi_request_timeout_seconds,
+        max_retries=settings.ytmusicapi_max_retries,
+        retry_backoff_base_seconds=settings.ytmusicapi_retry_backoff_base_seconds,
+        retry_backoff_max_seconds=settings.ytmusicapi_retry_backoff_max_seconds,
+    )
+    playlist_info = PlaylistInfoService(
+        cookies_path=cookies_path,
+        api_config=api_config,
+    )
     subscription_service = SubscriptionService(
         repository=repository,
         playlist_info=playlist_info,
@@ -175,6 +186,24 @@ def create_services(repository: SubscriptionRepository) -> Services:
         subscription_service=subscription_service,
         cache_path=settings.cache_path,
         job_timeout=settings.job_timeout_seconds,
+        ytdlp_sleep_requests_seconds=settings.ytdlp_sleep_requests_seconds,
+        ytdlp_sleep_interval_seconds=settings.ytdlp_sleep_interval_seconds,
+        ytdlp_max_sleep_interval_seconds=settings.ytdlp_max_sleep_interval_seconds,
+        ytdlp_max_retries=settings.ytdlp_max_retries,
+        ytdlp_retry_backoff_base_seconds=settings.ytdlp_retry_backoff_base_seconds,
+        ytdlp_retry_backoff_max_seconds=settings.ytdlp_retry_backoff_max_seconds,
+        ytmusicapi_sleep_min_seconds=settings.ytmusicapi_sleep_min_seconds,
+        ytmusicapi_sleep_max_seconds=settings.ytmusicapi_sleep_max_seconds,
+        ytmusicapi_request_timeout_seconds=(
+            settings.ytmusicapi_request_timeout_seconds
+        ),
+        ytmusicapi_max_retries=settings.ytmusicapi_max_retries,
+        ytmusicapi_retry_backoff_base_seconds=(
+            settings.ytmusicapi_retry_backoff_base_seconds
+        ),
+        ytmusicapi_retry_backoff_max_seconds=(
+            settings.ytmusicapi_retry_backoff_max_seconds
+        ),
     )
 
     # Create scheduler

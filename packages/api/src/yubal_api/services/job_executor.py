@@ -56,6 +56,18 @@ class JobExecutor:
         subscription_service: SubscriptionService | None = None,
         cache_path: Path | None = None,
         job_timeout: float = 1800,
+        ytdlp_sleep_requests_seconds: float = 0.0,
+        ytdlp_sleep_interval_seconds: float = 0.0,
+        ytdlp_max_sleep_interval_seconds: float = 0.0,
+        ytdlp_max_retries: int = 3,
+        ytdlp_retry_backoff_base_seconds: float = 1.0,
+        ytdlp_retry_backoff_max_seconds: float = 30.0,
+        ytmusicapi_sleep_min_seconds: float = 0.0,
+        ytmusicapi_sleep_max_seconds: float = 0.0,
+        ytmusicapi_request_timeout_seconds: float = 30.0,
+        ytmusicapi_max_retries: int = 3,
+        ytmusicapi_retry_backoff_base_seconds: float = 1.0,
+        ytmusicapi_retry_backoff_max_seconds: float = 30.0,
     ) -> None:
         """Initialize the job executor.
 
@@ -88,6 +100,22 @@ class JobExecutor:
         self._subscription_service = subscription_service
         self._cache_path = cache_path
         self._job_timeout = job_timeout
+        self._ytdlp_sleep_requests_seconds = ytdlp_sleep_requests_seconds
+        self._ytdlp_sleep_interval_seconds = ytdlp_sleep_interval_seconds
+        self._ytdlp_max_sleep_interval_seconds = ytdlp_max_sleep_interval_seconds
+        self._ytdlp_max_retries = ytdlp_max_retries
+        self._ytdlp_retry_backoff_base_seconds = ytdlp_retry_backoff_base_seconds
+        self._ytdlp_retry_backoff_max_seconds = ytdlp_retry_backoff_max_seconds
+        self._ytmusicapi_sleep_min_seconds = ytmusicapi_sleep_min_seconds
+        self._ytmusicapi_sleep_max_seconds = ytmusicapi_sleep_max_seconds
+        self._ytmusicapi_request_timeout_seconds = ytmusicapi_request_timeout_seconds
+        self._ytmusicapi_max_retries = ytmusicapi_max_retries
+        self._ytmusicapi_retry_backoff_base_seconds = (
+            ytmusicapi_retry_backoff_base_seconds
+        )
+        self._ytmusicapi_retry_backoff_max_seconds = (
+            ytmusicapi_retry_backoff_max_seconds
+        )
 
         # Track background tasks to prevent GC during execution
         self._background_tasks: set[asyncio.Task[Any]] = set()
@@ -242,6 +270,18 @@ class JobExecutor:
                     self._download_ugc,
                     self._cache_path,
                     self._audio_quality,
+                    self._ytdlp_sleep_requests_seconds,
+                    self._ytdlp_sleep_interval_seconds,
+                    self._ytdlp_max_sleep_interval_seconds,
+                    self._ytdlp_max_retries,
+                    self._ytdlp_retry_backoff_base_seconds,
+                    self._ytdlp_retry_backoff_max_seconds,
+                    self._ytmusicapi_sleep_min_seconds,
+                    self._ytmusicapi_sleep_max_seconds,
+                    self._ytmusicapi_request_timeout_seconds,
+                    self._ytmusicapi_max_retries,
+                    self._ytmusicapi_retry_backoff_base_seconds,
+                    self._ytmusicapi_retry_backoff_max_seconds,
                 )
                 result = await asyncio.to_thread(
                     sync_service.run,

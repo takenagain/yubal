@@ -4,7 +4,7 @@ import logging
 from dataclasses import dataclass
 from pathlib import Path
 
-from yubal import ContentKind, parse_playlist_id
+from yubal import APIConfig, ContentKind, parse_playlist_id
 from yubal.client import YTMusicClient
 from yubal.models.ytmusic import Playlist
 from yubal.utils.url import parse_video_id
@@ -35,13 +35,17 @@ class _Classification:
 class PlaylistInfoService:
     """Service to fetch playlist metadata from YouTube Music."""
 
-    def __init__(self, cookies_path: Path | None = None) -> None:
+    def __init__(
+        self,
+        cookies_path: Path | None = None,
+        api_config: APIConfig | None = None,
+    ) -> None:
         """Initialize the service.
 
         Args:
             cookies_path: Optional path to cookies.txt for authenticated requests.
         """
-        self._client = YTMusicClient(cookies_path=cookies_path)
+        self._client = YTMusicClient(config=api_config, cookies_path=cookies_path)
 
     def get_playlist_metadata(self, url: str) -> PlaylistMetadata:
         """Get the metadata of a playlist from its URL.

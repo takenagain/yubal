@@ -1,11 +1,13 @@
 """Tests for YTMusicClient."""
 
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, call, patch
 
 import pytest
+import requests
 from ytmusicapi.auth.types import AuthType
 from ytmusicapi.exceptions import YTMusicServerError
-from yubal.client import YTMusicClient
+from yubal.client import YTMusicClient, _PacedSession
+from yubal.config import APIConfig
 from yubal.exceptions import (
     AuthenticationRequiredError,
     TrackNotFoundError,
@@ -386,3 +388,77 @@ class TestGetLyrics:
         client = YTMusicClient(ytmusic=mock_ytm)
         assert client.get_lyrics("") is None
         mock_ytm.get_lyrics.assert_not_called()
+
+
+class TestPacedSession:
+    def test_retries_429_and_respects_retry_after(self) -> None:
+        limited = MagicMock(status_code=429, headers={"Retry-After": "120"})
+        success = MagicMock(status_code=200, headers={})
+        config = APIConfig(
+            request_sleep_min_seconds=2.5,
+            request_sleep_max_seconds=6.0,
+            request_timeout_seconds=12.0,
+            max_retries=1,
+            retry_backoff_base_seconds=15.0,
+            retry_backoff_max_seconds=600.0,
+        )
+
+        with (
+            patch(
+                "requests.Session.request",
+                side_effect=[limited, success],
+            ) as request,
+            patch("yubal.client.random.uniform", return_value=3.0),
+            patch("yubal.client.time.sleep") as sleep,
+        ):
+            response = _PacedSession(config).get("https://example.invalid")
+
+        assert response is success
+        assert request.call_count == 2
+        assert all(item.kwargs["timeout"] == 12.0 for item in request.call_args_list)
+        assert call(120.0) in sleep.call_args_list
+        limited.close.assert_called_once()
+
+    def test_retries_transient_request_exception(self) -> None:
+        success = MagicMock(status_code=200, headers={})
+        config = APIConfig(max_retries=1, retry_backoff_max_seconds=30.0)
+
+        with (
+            patch(
+                "requests.Session.request",
+                side_effect=[requests.Timeout("slow"), success],
+            ) as request,
+            patch("yubal.client.random.uniform", return_value=1.0),
+            patch("yubal.client.time.sleep") as sleep,
+        ):
+            response = _PacedSession(config).get("https://example.invalid")
+
+        assert response is success
+        assert request.call_count == 2
+        assert call(1.0) in sleep.call_args_list
+
+    def test_raises_request_exception_after_budget_exhausted(self) -> None:
+        config = APIConfig(max_retries=1)
+
+        with (
+            patch(
+                "requests.Session.request",
+                side_effect=requests.ConnectionError("offline"),
+            ) as request,
+            patch("yubal.client.random.uniform", return_value=1.0),
+            patch("yubal.client.time.sleep"),
+            pytest.raises(requests.ConnectionError, match="offline"),
+        ):
+            _PacedSession(config).get("https://example.invalid")
+
+        assert request.call_count == 2
+
+    def test_retry_delay_never_exceeds_configured_cap(self) -> None:
+        config = APIConfig(
+            max_retries=1,
+            retry_backoff_base_seconds=30.0,
+            retry_backoff_max_seconds=30.0,
+        )
+
+        with patch("yubal.client.random.uniform", return_value=36.0):
+            assert _PacedSession(config)._retry_delay(0) == 30.0

@@ -690,6 +690,48 @@ class TestYTDLPDownloaderRetry:
         assert call_count == 2
         assert result.exists()
 
+    def test_retry_on_timeout_error(
+        self, download_config: DownloadConfig, tmp_path: Path
+    ) -> None:
+        """Should retry common transient transport failures."""
+        downloader = YTDLPDownloader(download_config)
+        output_path = tmp_path / "test_track"
+        call_count = 0
+
+        def mock_download(urls: list[str]) -> None:
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                raise Exception("The read operation timed out")
+            Path(f"{output_path}.opus").touch()
+
+        with patch("yt_dlp.YoutubeDL") as mock_ydl:
+            mock_instance = mock_ydl.return_value.__enter__.return_value
+            mock_instance.download = mock_download
+            with patch("time.sleep"):
+                result = downloader.download("test_video_id", output_path)
+
+        assert call_count == 2
+        assert result.exists()
+
+    def test_outer_loop_is_the_only_retry_owner(self, tmp_path: Path) -> None:
+        """yt-dlp retry counts must not multiply the outer retry budget."""
+        config = DownloadConfig(
+            base_path=tmp_path,
+            request_sleep_seconds=2.5,
+            download_sleep_min_seconds=8.0,
+            download_sleep_max_seconds=18.0,
+            max_retries=8,
+        )
+        opts = YTDLPDownloader(config)._build_yt_dlp_options(tmp_path / "track")
+
+        assert opts["retries"] == 0
+        assert opts["fragment_retries"] == 0
+        assert opts["extractor_retries"] == 0
+        assert opts["sleep_interval_requests"] == 2.5
+        assert opts["sleep_interval"] == 8.0
+        assert opts["max_sleep_interval"] == 18.0
+
 
 class TestCancellation:
     """Tests for cancellation during downloads."""

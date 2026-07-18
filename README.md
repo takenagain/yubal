@@ -136,6 +136,18 @@ docker compose up -d
 | `YUBAL_DOWNLOAD_UGC`            | Download user-generated content to `_Unofficial/` | `false`          |
 | `YUBAL_REPLAYGAIN`              | Apply track gain; album gain for complete albums  | `true`           |
 | `YUBAL_JOB_TIMEOUT_SECONDS`     | Job execution timeout in seconds                  | `1800`           |
+| `YUBAL_YTDLP_SLEEP_REQUESTS_SECONDS` | Pause between yt-dlp metadata requests        | `0`              |
+| `YUBAL_YTDLP_SLEEP_INTERVAL_SECONDS` | Minimum randomized pause before each download | `0`              |
+| `YUBAL_YTDLP_MAX_SLEEP_INTERVAL_SECONDS` | Maximum randomized pause before each download | `0`           |
+| `YUBAL_YTDLP_MAX_RETRIES`       | Retries for transient download failures           | `3`              |
+| `YUBAL_YTDLP_RETRY_BACKOFF_BASE_SECONDS` | Initial transient-error retry delay        | `1`              |
+| `YUBAL_YTDLP_RETRY_BACKOFF_MAX_SECONDS` | Maximum transient-error retry delay        | `30`             |
+| `YUBAL_YTMUSICAPI_SLEEP_MIN_SECONDS` | Minimum randomized pause before API requests | `0`           |
+| `YUBAL_YTMUSICAPI_SLEEP_MAX_SECONDS` | Maximum randomized pause before API requests | `0`           |
+| `YUBAL_YTMUSICAPI_REQUEST_TIMEOUT_SECONDS` | Timeout for each API request            | `30`             |
+| `YUBAL_YTMUSICAPI_MAX_RETRIES` | Retries for API 429/5xx responses                 | `3`              |
+| `YUBAL_YTMUSICAPI_RETRY_BACKOFF_BASE_SECONDS` | Initial API retry delay             | `1`              |
+| `YUBAL_YTMUSICAPI_RETRY_BACKOFF_MAX_SECONDS` | Maximum API retry delay             | `30`             |
 | `YUBAL_BASE_PATH`               | URL base path for reverse proxy subfolder         | —                |
 | `YUBAL_TZ`                      | Timezone (IANA format)                            | `UTC`            |
 

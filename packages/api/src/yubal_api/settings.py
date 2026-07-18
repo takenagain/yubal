@@ -76,6 +76,22 @@ class Settings(BaseSettings):
     )
     audio_quality: str = Field(default="0", description="Audio quality (0 = best)")
 
+    # yt-dlp request pacing and transient-error recovery
+    ytdlp_sleep_requests_seconds: float = Field(default=0.0, ge=0)
+    ytdlp_sleep_interval_seconds: float = Field(default=0.0, ge=0)
+    ytdlp_max_sleep_interval_seconds: float = Field(default=0.0, ge=0)
+    ytdlp_max_retries: int = Field(default=3, ge=0)
+    ytdlp_retry_backoff_base_seconds: float = Field(default=1.0, ge=0)
+    ytdlp_retry_backoff_max_seconds: float = Field(default=30.0, ge=0)
+
+    # ytmusicapi request pacing and transient-error recovery
+    ytmusicapi_sleep_min_seconds: float = Field(default=0.0, ge=0)
+    ytmusicapi_sleep_max_seconds: float = Field(default=0.0, ge=0)
+    ytmusicapi_request_timeout_seconds: float = Field(default=30.0, gt=0)
+    ytmusicapi_max_retries: int = Field(default=3, ge=0)
+    ytmusicapi_retry_backoff_base_seconds: float = Field(default=1.0, ge=0)
+    ytmusicapi_retry_backoff_max_seconds: float = Field(default=30.0, ge=0)
+
     # Lyrics settings
     fetch_lyrics: bool = Field(default=True, description="Fetch lyrics from lrclib.net")
     ytmusic_lyrics_fallback: bool = Field(

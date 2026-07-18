@@ -1,6 +1,6 @@
 """Configuration for yubal."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
 
@@ -20,10 +20,22 @@ class APIConfig:
     Attributes:
         search_limit: Maximum number of search results to return.
         ignore_spelling: Whether to ignore spelling in search queries.
+        request_sleep_min_seconds: Minimum randomized delay before API requests.
+        request_sleep_max_seconds: Maximum randomized delay before API requests.
+        request_timeout_seconds: Timeout for each API request.
+        max_retries: Retry count for transient API failures.
+        retry_backoff_base_seconds: Initial transient-error retry delay.
+        retry_backoff_max_seconds: Maximum transient-error retry delay.
     """
 
     search_limit: int = 1
     ignore_spelling: bool = True
+    request_sleep_min_seconds: float = 0.0
+    request_sleep_max_seconds: float = 0.0
+    request_timeout_seconds: float = 30.0
+    max_retries: int = 3
+    retry_backoff_base_seconds: float = 1.0
+    retry_backoff_max_seconds: float = 30.0
 
 
 @dataclass(frozen=True)
@@ -39,6 +51,12 @@ class DownloadConfig:
         ytmusic_lyrics_fallback: When fetch_lyrics is enabled, fall back to
             YouTube Music's lyrics if lrclib.net has no match.
         ascii_filenames: Transliterate unicode to ASCII in filenames.
+        request_sleep_seconds: Delay between yt-dlp metadata requests.
+        download_sleep_min_seconds: Minimum randomized delay before a download.
+        download_sleep_max_seconds: Maximum randomized delay before a download.
+        max_retries: Number of retries for transient download failures.
+        retry_backoff_base_seconds: Initial transient-error retry delay.
+        retry_backoff_max_seconds: Maximum transient-error retry delay.
     """
 
     base_path: Path
@@ -49,6 +67,12 @@ class DownloadConfig:
     ytmusic_lyrics_fallback: bool = True
     ascii_filenames: bool = False
     download_ugc: bool = False
+    request_sleep_seconds: float = 0.0
+    download_sleep_min_seconds: float = 0.0
+    download_sleep_max_seconds: float = 0.0
+    max_retries: int = 3
+    retry_backoff_base_seconds: float = 1.0
+    retry_backoff_max_seconds: float = 30.0
 
 
 @dataclass(frozen=True)
@@ -74,3 +98,4 @@ class PlaylistDownloadConfig:
     max_items: int | None = None
     apply_replaygain: bool = True
     cache_path: Path | None = None
+    api: APIConfig = field(default_factory=APIConfig)

@@ -2,6 +2,7 @@
 
 import logging
 import os
+import random
 import shutil
 import tempfile
 import time
@@ -82,8 +83,6 @@ class YTDLPDownloader:
     """
 
     YOUTUBE_MUSIC_URL = "https://music.youtube.com/watch?v={video_id}"
-    MAX_RETRIES: int = 3
-    RETRY_BASE_DELAY: float = 1.0  # seconds, doubles each retry (1s, 2s, 4s)
 
     def __init__(
         self,
@@ -141,13 +140,26 @@ class YTDLPDownloader:
             "no_warnings": self._config.quiet,
             "noprogress": self._config.quiet,
             # Rate limiting mitigation: exponential backoff (1s, 2s, 4s, 8s, ...)
-            "retry_sleep_functions": {
-                "http": lambda n: min(2**n, 30),  # Cap at 30s
-                "fragment": lambda n: min(2**n, 30),
-            },
-            # Fetch the EJS challenge solver. See issue #29 https://github.com/guillevc/yubal/issues/29
+            # Let the outer loop own all transient retries so yt-dlp and yubal
+            # do not multiply retry counts.
+            "retries": 0,
+            "fragment_retries": 0,
+            "extractor_retries": 0,
+            # Fetch the EJS challenge solver.
+            # See https://github.com/guillevc/yubal/issues/29
             "remote_components": ["ejs:github"],
         }
+
+        # Polite request pacing. yt-dlp randomizes the wait before each media
+        # download when both sleep_interval and max_sleep_interval are set.
+        if self._config.request_sleep_seconds > 0:
+            opts["sleep_interval_requests"] = self._config.request_sleep_seconds
+        if self._config.download_sleep_min_seconds > 0:
+            opts["sleep_interval"] = self._config.download_sleep_min_seconds
+            opts["max_sleep_interval"] = max(
+                self._config.download_sleep_min_seconds,
+                self._config.download_sleep_max_seconds,
+            )
 
         # Use cookies for age-restricted content, premium quality, etc.
         cookies = cookies_override or self._cookies_path
@@ -158,13 +170,26 @@ class YTDLPDownloader:
 
     def _is_retryable_error(self, error_msg: str) -> bool:
         """Check if the error is a retryable transient HTTP error."""
+        normalized = error_msg.casefold()
         retryable_patterns = (
-            "HTTP Error 403",
-            "403 Forbidden",
-            "HTTP Error 429",
-            "HTTP Error 5",  # Catches 500, 502, 503, etc.
+            "http error 403",
+            "403 forbidden",
+            "http error 429",
+            "http error 5",  # Catches 500, 502, 503, etc.
+            "timed out",
+            "timeout",
+            "connection reset",
+            "connection aborted",
+            "remote end closed",
+            "temporary failure",
+            "temporarily unavailable",
+            "network is unreachable",
+            "name resolution",
+            "unable to download webpage",
+            "read error",
+            "transport error",
         )
-        return any(pattern in error_msg for pattern in retryable_patterns)
+        return any(pattern in normalized for pattern in retryable_patterns)
 
     def _cleanup_partial_downloads(self, output_path: Path) -> None:
         """Remove partial download files before retry."""
@@ -237,7 +262,8 @@ class YTDLPDownloader:
                 _cancel_hook,
             ]
 
-            for attempt in range(self.MAX_RETRIES + 1):
+            max_attempts = self._config.max_retries + 1
+            for attempt in range(max_attempts):
                 try:
                     with yt_dlp.YoutubeDL(opts) as ydl:
                         ydl.download([url])
@@ -269,14 +295,22 @@ class YTDLPDownloader:
 
                     # Retryable transient errors (403, 429, 5xx)
                     if self._is_retryable_error(error_msg):
-                        if attempt < self.MAX_RETRIES:
-                            delay = self.RETRY_BASE_DELAY * (2**attempt)
+                        if attempt < self._config.max_retries:
+                            backoff = min(
+                                self._config.retry_backoff_base_seconds * (2**attempt),
+                                self._config.retry_backoff_max_seconds,
+                            )
+                            # Jitter avoids repeated retries landing in lockstep.
+                            delay = min(
+                                random.uniform(backoff * 0.8, backoff * 1.2),
+                                self._config.retry_backoff_max_seconds,
+                            )
                             logger.warning(
                                 "Transient error downloading %s (attempt %d/%d), "
                                 "retrying in %.1fs: %s",
                                 video_id,
                                 attempt + 1,
-                                self.MAX_RETRIES + 1,
+                                max_attempts,
                                 delay,
                                 error_msg,
                             )
@@ -287,12 +321,12 @@ class YTDLPDownloader:
                         logger.error(
                             "Failed to download %s after %d attempts: %s",
                             video_id,
-                            self.MAX_RETRIES + 1,
+                            max_attempts,
                             error_msg,
                         )
                         raise DownloadError(
                             f"Failed to download {video_id} after "
-                            f"{self.MAX_RETRIES + 1} attempts: {e}"
+                            f"{max_attempts} attempts: {e}"
                         ) from e
 
                     # Other errors - fail immediately
