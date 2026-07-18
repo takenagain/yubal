@@ -59,6 +59,21 @@ class TestMetadataExtractorService:
         assert tracks[0].title == "Test Song"
         assert mock_client.get_playlist_calls == ["PLtest123"]
 
+    def test_extract_forwards_max_items_to_playlist_fetch(
+        self,
+        mock_client: MockYTMusicClient,
+    ) -> None:
+        """A limit must bound the upstream fetch, not only the local result."""
+        service = MetadataExtractorService(mock_client)
+
+        list(
+            service.extract(
+                "https://music.youtube.com/playlist?list=RDgenerated", max_items=500
+            )
+        )
+
+        assert mock_client.get_playlist_limits == [500]
+
     def test_extract_with_album_lookup(
         self,
         mock_client: MockYTMusicClient,

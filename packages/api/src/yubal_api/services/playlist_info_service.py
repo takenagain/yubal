@@ -64,7 +64,10 @@ class PlaylistInfoService:
             UpstreamAPIError: If API request fails (502).
         """
         playlist_id = parse_playlist_id(url)
-        playlist = self._client.get_playlist(playlist_id)
+        # Subscription creation needs only title and thumbnail metadata. Avoid
+        # exhausting every continuation for generated mixes and large libraries;
+        # full extraction still uses the client's default ``limit=None``.
+        playlist = self._client.get_playlist(playlist_id, limit=1)
         title = playlist.title or "Unknown Playlist"
         thumbnail_url = playlist.thumbnails[-1].url if playlist.thumbnails else None
         return PlaylistMetadata(title=title, thumbnail_url=thumbnail_url)

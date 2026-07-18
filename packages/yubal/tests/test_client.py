@@ -236,6 +236,18 @@ class TestGetTrack:
 
 
 class TestGetPlaylist:
+    def test_forwards_track_limit(self) -> None:
+        mock_ytm = MagicMock()
+        mock_ytm.get_playlist.return_value = {
+            "title": "Limited Playlist",
+            "tracks": [],
+        }
+        client = YTMusicClient(ytmusic=mock_ytm)
+
+        client.get_playlist("playlist-id", limit=1)
+
+        mock_ytm.get_playlist.assert_called_once_with("playlist-id", limit=1)
+
     def test_normalizes_null_artists_to_empty_list(self) -> None:
         mock_ytm = MagicMock()
         mock_ytm.get_playlist.return_value = {

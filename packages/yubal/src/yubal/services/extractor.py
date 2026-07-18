@@ -171,7 +171,10 @@ class MetadataExtractorService:
         playlist_id = parse_playlist_id(url)
         logger.debug("Extracting metadata for playlist: %s", playlist_id)
 
-        playlist = self._client.get_playlist(playlist_id)
+        # Forward the limit upstream. Generated YouTube Music playlists can be
+        # effectively unbounded, so fetching everything and slicing afterward
+        # would still allow an unbounded API response and extraction workload.
+        playlist = self._client.get_playlist(playlist_id, limit=max_items)
         self._check_cancellation(cancel_token)
         playlist_total = len(playlist.tracks) + playlist.unavailable_count
         unavailable_count = playlist.unavailable_count

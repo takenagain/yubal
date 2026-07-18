@@ -266,13 +266,17 @@ class MockYTMusicClient:
         self._search_results = search_results or []
         self._upload_year = upload_year
         self.get_playlist_calls: list[str] = []
+        self.get_playlist_limits: list[int | None] = []
         self.get_album_calls: list[str] = []
         self.search_songs_calls: list[str] = []
         self.get_upload_year_calls: list[str] = []
 
-    def get_playlist(self, playlist_id: str) -> Playlist:
+    def get_playlist(
+        self, playlist_id: str, limit: int | None = None
+    ) -> Playlist:
         """Mock get_playlist."""
         self.get_playlist_calls.append(playlist_id)
+        self.get_playlist_limits.append(limit)
         if self._playlist is None:
             raise ValueError("No playlist configured")
         return self._playlist

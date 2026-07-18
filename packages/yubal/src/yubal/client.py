@@ -124,7 +124,9 @@ class YTMusicProtocol(Protocol):
     Implement this protocol to create mock clients for testing.
     """
 
-    def get_playlist(self, playlist_id: str) -> Playlist:
+    def get_playlist(
+        self, playlist_id: str, limit: int | None = None
+    ) -> Playlist:
         """Fetch a playlist by ID."""
         ...
 
@@ -203,11 +205,15 @@ class YTMusicClient:
         logger.info("No cookies configured for ytmusicapi requests")
         return YTMusic(requests_session=session)
 
-    def get_playlist(self, playlist_id: str) -> Playlist:
+    def get_playlist(
+        self, playlist_id: str, limit: int | None = None
+    ) -> Playlist:
         """Fetch a playlist by ID.
 
         Args:
             playlist_id: YouTube Music playlist ID.
+            limit: Maximum number of tracks to fetch. ``None`` fetches all
+                available tracks and remains the default for sync/extraction.
 
         Returns:
             Parsed Playlist model.
@@ -238,7 +244,7 @@ class YTMusicClient:
 
         logger.debug("Fetching playlist: %s", playlist_id)
         try:
-            data = self._ytm.get_playlist(playlist_id, limit=None)
+            data = self._ytm.get_playlist(playlist_id, limit=limit)
         except (YTMusicServerError, YTMusicUserError) as e:
             error_msg = str(e)
             logger.warning("YTMusic API error for playlist %s: %s", playlist_id, e)
