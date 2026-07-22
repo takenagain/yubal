@@ -77,6 +77,14 @@ yubal download "https://music.youtube.com/watch?v=VIDEO_ID" ~/Music --codec flac
 | `--no-m3u` | Disable M3U playlist file generation |
 | `--no-cover` | Disable cover image saving |
 | `--no-replaygain` | Disable ReplayGain tagging |
+| `--no-cache` | Ignore existing metadata caches and refresh from YouTube Music |
+
+Uncapped playlist downloads persist their extracted metadata under
+`OUTPUT_DIR/_Playlists/.yubal-resume/` before downloading media. If a run is
+interrupted, running the same command again reuses that metadata and skips existing
+audio. A successful run marks the snapshot complete so the following sync refreshes
+the playlist upstream. `--no-cache` forces that refresh immediately while still
+writing a new snapshot for interruption safety.
 
 ReplayGain applies track gain to downloaded files. Album gain is only calculated
 for complete album downloads; playlists and partial album downloads use track

@@ -47,6 +47,10 @@ class CreateJobRequest(BaseModel):
         le=10000,
         description="Maximum number of tracks to download",
     )
+    no_cache: bool = Field(
+        default=False,
+        description="Ignore existing metadata caches and refresh from upstream",
+    )
 
 
 class JobsResponse(BaseModel):

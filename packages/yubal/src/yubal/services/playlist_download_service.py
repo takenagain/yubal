@@ -25,6 +25,10 @@ from yubal.services.artifacts import (
 from yubal.services.cache import ExtractionCache
 from yubal.services.download_service import DownloadService
 from yubal.services.extractor import MetadataExtractorService
+from yubal.services.playlist_resume_cache import (
+    PlaylistResumeCache,
+    PlaylistResumeSnapshot,
+)
 from yubal.services.replaygain import ReplayGainProtocol, ReplayGainService
 
 logger = logging.getLogger(__name__)
@@ -116,7 +120,17 @@ class PlaylistDownloadService:
             ascii_filenames=config.download.ascii_filenames,
         )
         self._replaygain = replaygain or ReplayGainService()
-        self._cache = ExtractionCache(config.cache_path) if config.cache_path else None
+        self._cache = (
+            ExtractionCache(config.cache_path)
+            if config.cache_path and not config.no_cache
+            else None
+        )
+        # Generated/capped playlists are intentionally refreshed every run.
+        self._resume_cache = (
+            PlaylistResumeCache(config.download.base_path)
+            if config.max_items is None
+            else None
+        )
 
         # Store last result for retrieval after iteration
         self._last_result: PlaylistDownloadResult | None = None
@@ -186,13 +200,28 @@ class PlaylistDownloadService:
             # Phase 1: Extract metadata (all URL types: track, album, playlist)
             extracted_tracks: list[TrackMetadata] = []
             playlist_info: PlaylistInfo | None = None
+            last_extract_progress: ExtractProgress | None = None
+            resumed = False
 
-            for progress, extract_progress in self._extract_phase(url, cancel_token):
+            snapshot = (
+                self._resume_cache.load_incomplete(url, self._config.max_items)
+                if self._resume_cache is not None and not self._config.no_cache
+                else None
+            )
+            extraction = (
+                self._resume_extract_phase(snapshot, cancel_token)
+                if snapshot is not None
+                else self._extract_phase(url, cancel_token)
+            )
+            resumed = snapshot is not None
+
+            for progress, extract_progress in extraction:
                 if extract_progress.track is not None:
                     extracted_tracks.append(extract_progress.track)
                     if self._cache is not None:
                         self._cache.add(extract_progress.track)
                 playlist_info = extract_progress.playlist_info
+                last_extract_progress = extract_progress
                 yield progress
 
             # Early exit if no tracks found
@@ -200,6 +229,22 @@ class PlaylistDownloadService:
                 logger.warning("No tracks extracted, nothing to download")
                 self._last_result = None
                 return
+
+            if (
+                not resumed
+                and self._resume_cache is not None
+                and last_extract_progress is not None
+            ):
+                cache_path = self._resume_cache.save_incomplete(
+                    url=url,
+                    max_items=self._config.max_items,
+                    playlist_total=last_extract_progress.playlist_total,
+                    skipped_by_reason=last_extract_progress.skipped_by_reason,
+                    playlist_info=playlist_info,
+                    tracks=extracted_tracks,
+                )
+                if cache_path is not None:
+                    logger.info("Persisted playlist resume metadata: %s", cache_path)
 
             # Phase 2: Download tracks to disk
             download_results: list[DownloadResult] = []
@@ -235,6 +280,13 @@ class PlaylistDownloadService:
             self._last_result = self._build_final_result(
                 playlist_info, download_results, artifacts
             )
+
+            if (
+                len(download_results) == len(extracted_tracks)
+                and self._last_result.failed_count == 0
+                and self._resume_cache is not None
+            ):
+                self._resume_cache.mark_complete(url)
 
             self._log_failed_downloads(download_results)
 
@@ -359,6 +411,39 @@ class PlaylistDownloadService:
                     extract_progress=progress,
                 ),
                 progress,
+            )
+
+    def _resume_extract_phase(
+        self,
+        snapshot: PlaylistResumeSnapshot,
+        cancel_token: CancelToken | None,
+    ) -> Iterator[tuple[PlaylistProgress, ExtractProgress]]:
+        """Replay persisted metadata without contacting YouTube Music."""
+        self._check_cancellation(cancel_token)
+        total = len(snapshot.tracks)
+        logger.info(
+            "Loaded resume metadata for %d tracks from disk",
+            total,
+            extra={"phase": "extracting", "phase_num": 1},
+        )
+        for current, track in enumerate(snapshot.tracks, start=1):
+            self._check_cancellation(cancel_token)
+            extract_progress = ExtractProgress(
+                current=current,
+                total=total,
+                playlist_total=snapshot.playlist_total,
+                skipped_by_reason=snapshot.skipped_by_reason,
+                track=track,
+                playlist_info=snapshot.playlist_info,
+            )
+            yield (
+                PlaylistProgress(
+                    phase="extracting",
+                    current=current,
+                    total=total,
+                    extract_progress=extract_progress,
+                ),
+                extract_progress,
             )
 
     # ============================================================================

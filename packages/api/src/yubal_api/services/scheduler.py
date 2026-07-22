@@ -106,7 +106,10 @@ class Scheduler:
                 await self._sync_all_enabled()
 
     def _create_jobs_for_subscriptions(
-        self, subscriptions: list[Subscription]
+        self,
+        subscriptions: list[Subscription],
+        *,
+        no_cache: bool = False,
     ) -> list[str]:
         """Create sync jobs for given subscriptions."""
         job_ids: list[str] = []
@@ -117,6 +120,7 @@ class Scheduler:
                     subscription.max_items,
                     JobSource.SCHEDULER,
                     subscription.id,
+                    no_cache,
                 )
                 if job is None:
                     logger.warning(
@@ -148,18 +152,20 @@ class Scheduler:
             self._subscription_service.list(enabled=True)
         )
 
-    def sync_subscription(self, subscription_id: UUID) -> str | None:
+    def sync_subscription(
+        self, subscription_id: UUID, *, no_cache: bool = False
+    ) -> str | None:
         """Create sync job for a single subscription. Returns job_id or None."""
         try:
             subscription = self._subscription_service.get(subscription_id)
         except SubscriptionNotFoundError:
             return None
 
-        job_ids = self._create_jobs_for_subscriptions([subscription])
+        job_ids = self._create_jobs_for_subscriptions([subscription], no_cache=no_cache)
         return job_ids[0] if job_ids else None
 
-    def sync_all(self) -> list[str]:
+    def sync_all(self, *, no_cache: bool = False) -> list[str]:
         """Create sync jobs for all enabled subscriptions. Returns job_ids."""
         return self._create_jobs_for_subscriptions(
-            self._subscription_service.list(enabled=True)
+            self._subscription_service.list(enabled=True), no_cache=no_cache
         )

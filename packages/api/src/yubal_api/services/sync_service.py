@@ -301,6 +301,7 @@ class SyncService:
         on_progress: ProgressCallback | None,
         cancel_token: CancelToken,
         max_items: int | None = None,
+        no_cache: bool = False,
     ) -> SyncResult:
         """Execute the full extraction and download workflow.
 
@@ -314,6 +315,7 @@ class SyncService:
             on_progress: Optional callback for progress updates.
             cancel_token: Token for cooperative cancellation.
             max_items: Maximum number of tracks to download (None for all).
+            no_cache: Ignore existing metadata caches and refresh from upstream.
 
         Returns:
             SyncResult with operation outcome and metadata.
@@ -323,6 +325,7 @@ class SyncService:
             on_progress=on_progress,
             cancel_token=cancel_token,
             max_items=max_items,
+            no_cache=no_cache,
             base_path=self.base_path,
             codec=self._codec,
             audio_format=self.audio_format,
@@ -373,6 +376,7 @@ class _SyncWorkflow:
     on_progress: ProgressCallback | None
     cancel_token: CancelToken
     max_items: int | None
+    no_cache: bool
     base_path: Path
     codec: AudioCodec
     audio_format: str
@@ -458,6 +462,7 @@ class _SyncWorkflow:
             max_items=self.max_items,
             apply_replaygain=self.apply_replaygain,
             cache_path=self.cache_path,
+            no_cache=self.no_cache,
             api=APIConfig(
                 request_sleep_min_seconds=self.ytmusicapi_sleep_min_seconds,
                 request_sleep_max_seconds=self.ytmusicapi_sleep_max_seconds,

@@ -27,8 +27,17 @@ class FakeJobStore:
         max_items: int | None = None,
         source: JobSource = JobSource.MANUAL,
         subscription_id: UUID | None = None,
+        no_cache: bool = False,
     ) -> tuple[Job, bool] | None:
-        job = Job(id="test-job", url=url, audio_format=audio_format)
+        job = Job(
+            id="test-job",
+            url=url,
+            audio_format=audio_format,
+            max_items=max_items,
+            source=source,
+            subscription_id=subscription_id,
+            no_cache=no_cache,
+        )
         return job, True
 
     def transition(self, job_id: str, status: JobStatus, **kwargs: Any) -> Job:
@@ -180,3 +189,39 @@ class TestExecutorAudioQuality:
         await executor._run_job("test-job", "https://example.com")
 
         assert captured_quality == [0]
+
+
+@pytest.mark.enable_socket
+class TestExecutorCacheControl:
+    """Tests for cache-control propagation through JobExecutor."""
+
+    @pytest.mark.asyncio
+    async def test_no_cache_passed_to_sync_service(
+        self,
+        tmp_path: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A no-cache job should force SyncService to refresh metadata."""
+        store = FakeJobStore()
+        executor = JobExecutor(job_store=store, base_path=tmp_path)
+        captured: list[bool] = []
+
+        def capture_run(
+            _self: Any,
+            _url: str,
+            _on_progress: Any,
+            _cancel_token: Any,
+            _max_items: int | None,
+            no_cache: bool,
+        ) -> SyncResult:
+            captured.append(no_cache)
+            return SyncResult(success=True)
+
+        monkeypatch.setattr(
+            "yubal_api.services.job_executor.SyncService.run",
+            capture_run,
+        )
+
+        await executor._run_job("test-job", "https://example.com", no_cache=True)
+
+        assert captured == [True]

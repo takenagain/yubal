@@ -55,7 +55,9 @@ async def create_job(
 
     Jobs are queued and executed sequentially. Returns 409 if queue is full.
     """
-    job = job_executor.create_and_start_job(request.url, request.max_items)
+    job = job_executor.create_and_start_job(
+        request.url, request.max_items, no_cache=request.no_cache
+    )
 
     if job is None:
         raise QueueFullError()

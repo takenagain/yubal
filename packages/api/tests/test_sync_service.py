@@ -65,3 +65,25 @@ class TestSyncServiceAudioQuality:
                 config = mock_create.call_args[0][0]
                 assert config.download.quality == 3
                 assert config.download.codec == AudioCodec(codec)
+
+    def test_no_cache_passed_to_playlist_config(self, tmp_path: Path) -> None:
+        """The API workflow should pass cache bypass to the Yubal service."""
+        service = SyncService(base_path=tmp_path, audio_format="opus")
+
+        with patch(
+            "yubal_api.services.sync_service.create_playlist_downloader"
+        ) as mock_create:
+            mock_create.return_value = None
+
+            try:
+                service.run(
+                    "https://example.com",
+                    None,
+                    __import__("yubal").CancelToken(),
+                    no_cache=True,
+                )
+            except Exception:
+                pass
+
+            config = mock_create.call_args[0][0]
+            assert config.no_cache is True

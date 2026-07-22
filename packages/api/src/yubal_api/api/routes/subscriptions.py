@@ -27,9 +27,10 @@ router = APIRouter(prefix="/subscriptions", tags=["subscriptions"])
 @router.post("/sync", response_model=SyncResponse)
 async def sync_all_subscriptions(
     scheduler: SchedulerDep,
+    no_cache: bool = False,
 ) -> SyncResponse:
     """Sync all enabled subscriptions."""
-    job_ids = scheduler.sync_all()
+    job_ids = scheduler.sync_all(no_cache=no_cache)
     return SyncResponse(job_ids=job_ids)
 
 
@@ -88,12 +89,13 @@ async def sync_subscription(
     subscription_id: UUID,
     service: SubscriptionServiceDep,
     scheduler: SchedulerDep,
+    no_cache: bool = False,
 ) -> SyncResponse:
     """Sync a single subscription."""
     service.get(
         subscription_id
     )  # Validates existence, raises SubscriptionNotFoundError
-    job_id = scheduler.sync_subscription(subscription_id)
+    job_id = scheduler.sync_subscription(subscription_id, no_cache=no_cache)
     if job_id is None:
         raise QueueFullError()
     return SyncResponse(job_ids=[job_id])

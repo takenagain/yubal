@@ -128,6 +128,7 @@ class JobExecutor:
         max_items: int | None = None,
         source: JobSource = JobSource.MANUAL,
         subscription_id: UUID | None = None,
+        no_cache: bool = False,
     ) -> Job | None:
         """Create a new job and start it if ready.
 
@@ -140,12 +141,18 @@ class JobExecutor:
             max_items: Maximum number of items to download (None for all).
             source: Source of the job (manual API call or scheduler).
             subscription_id: Optional subscription that triggered this job.
+            no_cache: Ignore existing metadata caches for this job.
 
         Returns:
             The created Job, or None if queue is full.
         """
         result = self._job_store.create(
-            url, self._audio_format, max_items, source, subscription_id
+            url,
+            self._audio_format,
+            max_items,
+            source,
+            subscription_id,
+            no_cache,
         )
         if result is None:
             return None
@@ -166,7 +173,13 @@ class JobExecutor:
             job: The job to start executing.
         """
         task = asyncio.create_task(
-            self._run_job(job.id, job.url, job.max_items, job.subscription_id),
+            self._run_job(
+                job.id,
+                job.url,
+                job.max_items,
+                job.subscription_id,
+                job.no_cache,
+            ),
             name=f"job-{job.id[:8]}",  # Helpful for debugging
         )
         self._background_tasks.add(task)
@@ -210,6 +223,7 @@ class JobExecutor:
         url: str,
         max_items: int | None = None,
         subscription_id: UUID | None = None,
+        no_cache: bool = False,
     ) -> None:
         """Background task that runs the sync operation."""
         cancel_token = CancelToken()
@@ -289,6 +303,7 @@ class JobExecutor:
                     on_progress,
                     cancel_token,
                     max_items,
+                    no_cache,
                 )
 
                 # Handle result (cancelled status already set by cancel_job API)

@@ -89,6 +89,7 @@ class PlaylistDownloadConfig:
         max_items: Maximum number of tracks to download.
         apply_replaygain: Whether to apply ReplayGain tags using rsgain.
         cache_path: Directory for extraction cache. None disables caching.
+        no_cache: Ignore existing metadata caches and refresh them from upstream.
     """
 
     download: DownloadConfig
@@ -98,4 +99,5 @@ class PlaylistDownloadConfig:
     max_items: int | None = None
     apply_replaygain: bool = True
     cache_path: Path | None = None
+    no_cache: bool = False
     api: APIConfig = field(default_factory=APIConfig)

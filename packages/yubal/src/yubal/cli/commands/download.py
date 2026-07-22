@@ -73,6 +73,13 @@ def download_cmd(
         bool,
         typer.Option("--no-replaygain", help="Disable ReplayGain tagging."),
     ] = False,
+    no_cache: Annotated[
+        bool,
+        typer.Option(
+            "--no-cache",
+            help="Ignore cached metadata and refresh it from YouTube Music.",
+        ),
+    ] = False,
     ascii_filenames: Annotated[
         bool,
         typer.Option(
@@ -122,6 +129,7 @@ def download_cmd(
             save_cover=not no_cover,
             max_items=max_items,
             apply_replaygain=not no_replaygain,
+            no_cache=no_cache,
         )
         service = PlaylistDownloadService(config, cookies_path=cookies)
 

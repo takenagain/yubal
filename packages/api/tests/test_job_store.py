@@ -60,6 +60,7 @@ class TestJobLifecycle:
         assert job.url == "https://music.youtube.com/playlist?list=PLtest"
         assert job.audio_format == AudioCodec.OPUS
         assert job.max_items is None
+        assert job.no_cache is False
         assert job.status == JobStatus.PENDING
         assert job.progress == 0.0
         assert job.content_info is None
@@ -86,6 +87,16 @@ class TestJobLifecycle:
         assert result is not None
         job, _ = result
         assert job.max_items == 5
+
+    def test_create_with_no_cache(self, store: JobStore) -> None:
+        """Created job should retain the metadata cache override."""
+        result = store.create(
+            "https://music.youtube.com/playlist?list=PLtest",
+            no_cache=True,
+        )
+        assert result is not None
+        job, _ = result
+        assert job.no_cache is True
 
     def test_create_defaults_to_manual_source(self, store: JobStore) -> None:
         """Created job should default to MANUAL source when not specified."""

@@ -440,6 +440,12 @@ export interface components {
              * @description Maximum number of tracks to download
              */
             max_items?: number | null;
+            /**
+             * No Cache
+             * @description Ignore existing metadata caches and refresh from upstream
+             * @default false
+             */
+            no_cache?: boolean;
         };
         /**
          * ErrorResponse
@@ -486,6 +492,11 @@ export interface components {
              * @default null
              */
             max_items: number | null;
+            /**
+             * No Cache
+             * @default false
+             */
+            no_cache: boolean;
             /**
              * Subscription Id
              * @default null
@@ -1316,7 +1327,9 @@ export interface operations {
     };
     sync_all_subscriptions_api_subscriptions_sync_post: {
         parameters: {
-            query?: never;
+            query?: {
+                no_cache?: boolean;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -1465,7 +1478,9 @@ export interface operations {
     };
     sync_subscription_api_subscriptions__subscription_id__sync_post: {
         parameters: {
-            query?: never;
+            query?: {
+                no_cache?: boolean;
+            };
             header?: never;
             path: {
                 subscription_id: string;

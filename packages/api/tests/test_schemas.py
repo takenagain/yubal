@@ -1,7 +1,7 @@
 """Tests for API schemas."""
 
 import pytest
-from yubal_api.schemas.jobs import validate_youtube_music_url
+from yubal_api.schemas.jobs import CreateJobRequest, validate_youtube_music_url
 
 
 class TestValidateYouTubeMusicUrl:
@@ -76,3 +76,18 @@ class TestValidateYouTubeMusicUrl:
         """Should strip whitespace from URL."""
         url = "  https://music.youtube.com/watch?v=abc123  "
         assert validate_youtube_music_url(url) == url.strip()
+
+    def test_create_job_no_cache_defaults_false(self) -> None:
+        """Manual jobs should use metadata caches unless explicitly bypassed."""
+        request = CreateJobRequest(
+            url="https://music.youtube.com/playlist?list=PLtest123"
+        )
+        assert request.no_cache is False
+
+    def test_create_job_accepts_no_cache(self) -> None:
+        """Manual jobs should accept an explicit metadata refresh request."""
+        request = CreateJobRequest(
+            url="https://music.youtube.com/playlist?list=PLtest123",
+            no_cache=True,
+        )
+        assert request.no_cache is True

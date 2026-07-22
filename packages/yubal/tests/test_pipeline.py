@@ -1,5 +1,6 @@
 """Tests for PlaylistDownloadService pipeline."""
 
+import json
 import logging
 from pathlib import Path
 from typing import Protocol, cast
@@ -9,7 +10,7 @@ import pytest
 from yubal.config import DownloadConfig, PlaylistDownloadConfig
 from yubal.exceptions import CancellationError
 from yubal.models.cancel import CancelToken
-from yubal.models.enums import ContentKind, DownloadStatus, VideoType
+from yubal.models.enums import ContentKind, DownloadStatus, SkipReason, VideoType
 from yubal.models.progress import DownloadProgress, ExtractProgress
 from yubal.models.results import DownloadResult
 from yubal.models.track import PlaylistInfo, TrackMetadata
@@ -270,3 +271,147 @@ class TestPipelineCancellation:
         mock_extractor.extract.assert_called_once()
         call_kwargs = mock_extractor.extract.call_args
         assert call_kwargs.kwargs.get("cancel_token") is token
+
+
+class TestPlaylistResume:
+    """Tests for disk-backed resume metadata in the playlist pipeline."""
+
+    url = "https://music.youtube.com/playlist?list=PLresume123"
+
+    @staticmethod
+    def _config(tmp_path: Path, *, no_cache: bool = False) -> PlaylistDownloadConfig:
+        return PlaylistDownloadConfig(
+            download=DownloadConfig(base_path=tmp_path),
+            generate_m3u=False,
+            save_cover=False,
+            apply_replaygain=False,
+            no_cache=no_cache,
+        )
+
+    @staticmethod
+    def _extract_progress(
+        track: TrackMetadata, playlist_info: PlaylistInfo
+    ) -> ExtractProgress:
+        return ExtractProgress(
+            current=1,
+            total=1,
+            playlist_total=1,
+            skipped_by_reason={},
+            track=track,
+            playlist_info=playlist_info,
+        )
+
+    def test_interrupted_run_resumes_without_upstream_fetch(
+        self,
+        single_track_metadata: TrackMetadata,
+        single_track_playlist_info: PlaylistInfo,
+        tmp_path: Path,
+    ) -> None:
+        """An interrupted download should replay metadata from disk next time."""
+        playlist_info = single_track_playlist_info.model_copy(
+            update={"playlist_id": "PLresume123", "kind": ContentKind.PLAYLIST}
+        )
+        extractor = MagicMock()
+        extractor.extract.return_value = iter(
+            [self._extract_progress(single_track_metadata, playlist_info)]
+        )
+        interrupted_downloader = MagicMock()
+        interrupted_downloader.download_tracks.side_effect = CancellationError(
+            "shutdown"
+        )
+
+        first_service = PlaylistDownloadService(
+            config=self._config(tmp_path),
+            extractor=extractor,
+            downloader=interrupted_downloader,
+        )
+        with pytest.raises(CancellationError):
+            list(first_service.download_playlist(self.url))
+
+        manifest = tmp_path / "_Playlists/.yubal-resume/PLresume123.json"
+        assert manifest.exists()
+        assert json.loads(manifest.read_text())["complete"] is False
+
+        resumed_extractor = MagicMock()
+        resumed_extractor.extract.side_effect = AssertionError(
+            "resume contacted YouTube Music"
+        )
+        resumed_downloader = MagicMock()
+        resumed_downloader.download_tracks.return_value = iter(
+            [
+                DownloadProgress(
+                    current=1,
+                    total=1,
+                    result=DownloadResult(
+                        track=single_track_metadata,
+                        status=DownloadStatus.SKIPPED,
+                        skip_reason=SkipReason.FILE_EXISTS,
+                    ),
+                )
+            ]
+        )
+        composer = MagicMock()
+        composer.compose.return_value = ArtifactPaths()
+
+        resumed_service = PlaylistDownloadService(
+            config=self._config(tmp_path),
+            extractor=resumed_extractor,
+            downloader=resumed_downloader,
+            composer=composer,
+        )
+        list(resumed_service.download_playlist(self.url))
+
+        resumed_extractor.extract.assert_not_called()
+        resumed_tracks = resumed_downloader.download_tracks.call_args.args[0]
+        assert resumed_tracks == [single_track_metadata]
+        assert json.loads(manifest.read_text())["complete"] is True
+
+    def test_no_cache_bypasses_incomplete_resume_metadata(
+        self,
+        single_track_metadata: TrackMetadata,
+        single_track_playlist_info: PlaylistInfo,
+        tmp_path: Path,
+    ) -> None:
+        """--no-cache should force a fresh extraction despite a resume file."""
+        playlist_info = single_track_playlist_info.model_copy(
+            update={"playlist_id": "PLresume123", "kind": ContentKind.PLAYLIST}
+        )
+        stale_track = single_track_metadata.model_copy(update={"title": "Stale"})
+
+        stale_extractor = MagicMock()
+        stale_extractor.extract.return_value = iter(
+            [self._extract_progress(stale_track, playlist_info)]
+        )
+        interrupted_downloader = MagicMock()
+        interrupted_downloader.download_tracks.side_effect = CancellationError(
+            "shutdown"
+        )
+        with pytest.raises(CancellationError):
+            list(
+                PlaylistDownloadService(
+                    config=self._config(tmp_path),
+                    extractor=stale_extractor,
+                    downloader=interrupted_downloader,
+                ).download_playlist(self.url)
+            )
+
+        fresh_extractor = MagicMock()
+        fresh_extractor.extract.return_value = iter(
+            [self._extract_progress(single_track_metadata, playlist_info)]
+        )
+        fresh_downloader = MagicMock()
+        fresh_downloader.download_tracks.side_effect = CancellationError("stop")
+
+        with pytest.raises(CancellationError):
+            list(
+                PlaylistDownloadService(
+                    config=self._config(tmp_path, no_cache=True),
+                    extractor=fresh_extractor,
+                    downloader=fresh_downloader,
+                ).download_playlist(self.url)
+            )
+
+        fresh_extractor.extract.assert_called_once()
+        manifest = tmp_path / "_Playlists/.yubal-resume/PLresume123.json"
+        document = json.loads(manifest.read_text())
+        assert document["tracks"][0]["title"] == single_track_metadata.title
