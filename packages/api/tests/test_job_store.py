@@ -125,9 +125,10 @@ class TestDurability:
             repository=job_repository,
         )
 
-        job, should_start = job_store.create(
-            "https://music.youtube.com/playlist?list=PLtest"
-        )
+        created = job_store.create("https://music.youtube.com/playlist?list=PLtest")
+        assert created is not None
+        job = created.job
+        should_start = created.should_start
 
         assert should_start is True
         assert job_repository.get(job.id) is not None
@@ -161,7 +162,7 @@ class TestDurability:
         """A failed update cannot leak a changed in-memory job."""
         created = store.create("https://music.youtube.com/playlist?list=PLtest")
         assert created is not None
-        job, _ = created
+        job = created.job
         event_bus.events.clear()
 
         def fail_save(_job: Any) -> None:
@@ -188,7 +189,7 @@ class TestDurability:
         """Cancellation and deletion cannot leave database and memory divergent."""
         created = store.create("https://music.youtube.com/playlist?list=PLtest")
         assert created is not None
-        job, _ = created
+        job = created.job
         event_bus.events.clear()
 
         def fail_save(_job: Any) -> None:
@@ -225,12 +226,12 @@ class TestDurability:
         one = store.create("https://music.youtube.com/playlist?list=PL1")
         two = store.create("https://music.youtube.com/playlist?list=PL2")
         assert one is not None and two is not None
-        store.transition(one[0].id, JobStatus.COMPLETED)
-        store.transition(two[0].id, JobStatus.FAILED)
+        store.transition(one.job.id, JobStatus.COMPLETED)
+        store.transition(two.job.id, JobStatus.FAILED)
         event_bus.events.clear()
 
         def fail_clear(*, protected_job_id: str | None) -> list[str]:
-            assert protected_job_id == one[0].id
+            assert protected_job_id == one.job.id
             raise OSError("simulated SQLite write failure")
 
         monkeypatch.setattr(job_repository, "delete_finished", fail_clear)
@@ -238,7 +239,7 @@ class TestDurability:
             store.clear_finished()
 
         assert isinstance(error.value.__cause__, OSError)
-        assert [job.id for job in store.get_all()] == [one[0].id, two[0].id]
+        assert [job.id for job in store.get_all()] == [one.job.id, two.job.id]
         assert event_bus.events == []
 
     def test_active_terminal_job_is_not_deleted_or_cleared_until_release(
@@ -250,7 +251,7 @@ class TestDurability:
         """Executor cleanup retains the active row despite its terminal state."""
         created = store.create("https://music.youtube.com/playlist?list=PLactive")
         assert created is not None
-        job, _ = created
+        job = created.job
         store.transition(job.id, JobStatus.COMPLETED)
         event_bus.events.clear()
 
@@ -271,7 +272,7 @@ class TestDurability:
         """Callers holding a job reference observe committed updates in place."""
         created = store.create("https://music.youtube.com/playlist?list=PLidentity")
         assert created is not None
-        job, _ = created
+        job = created.job
 
         updated = store.transition(job.id, JobStatus.DOWNLOADING, progress=0.5)
         assert updated is job
@@ -313,14 +314,14 @@ class TestDurability:
         )
         first = job_store.create("https://music.youtube.com/playlist?list=PL1")
         assert first is not None
-        job_store.transition(first[0].id, JobStatus.COMPLETED)
-        assert job_store.release_active(first[0].id) is True
-        assert job_store.delete(first[0].id) is True
+        job_store.transition(first.job.id, JobStatus.COMPLETED)
+        assert job_store.release_active(first.job.id) is True
+        assert job_store.delete(first.job.id) is True
 
         second = job_store.create("https://music.youtube.com/playlist?list=PL2")
         assert second is not None
-        assert job_store.cancel(second[0].id) is True
-        assert job_store.release_active(second[0].id) is True
+        assert job_store.cancel(second.job.id) is True
+        assert job_store.release_active(second.job.id) is True
         assert job_store.clear_finished() == 1
 
     def test_duplicate_nonterminal_subscription_returns_existing(
@@ -339,9 +340,27 @@ class TestDurability:
 
         assert first is not None
         assert second is not None
-        assert second[0].id == first[0].id
-        assert second[1] is False
-        assert [job.id for job in job_repository.list_ordered()] == [first[0].id]
+        assert second.job.id == first.job.id
+        assert second.should_start is False
+        assert first.deduplicated is False
+        assert second.deduplicated is True
+        assert [job.id for job in job_repository.list_ordered()] == [first.job.id]
+
+    def test_queued_new_subscription_is_not_deduplicated(self, store: JobStore) -> None:
+        """The inactive worker slot alone must not be mistaken for reuse."""
+        first = store.create(
+            "https://music.youtube.com/playlist?list=first",
+            subscription_id=UUID("00000000-0000-0000-0000-000000000001"),
+        )
+        second = store.create(
+            "https://music.youtube.com/playlist?list=second",
+            subscription_id=UUID("00000000-0000-0000-0000-000000000002"),
+        )
+
+        assert first is not None
+        assert second is not None
+        assert second.should_start is False
+        assert second.deduplicated is False
 
     def test_all_mutations_persist_before_their_events(
         self,
@@ -352,7 +371,7 @@ class TestDurability:
         """Transition, cancellation, deletion, and clear all commit first."""
         created = store.create("https://music.youtube.com/playlist?list=PL1")
         assert created is not None
-        job, _ = created
+        job = created.job
 
         event_bus.events.clear()
         updated = store.transition(job.id, JobStatus.COMPLETED)
@@ -369,14 +388,14 @@ class TestDurability:
         one = store.create("https://music.youtube.com/playlist?list=PL2")
         two = store.create("https://music.youtube.com/playlist?list=PL3")
         assert one is not None and two is not None
-        assert store.cancel(one[0].id) is True
-        assert store.release_active(one[0].id) is True
-        store.transition(two[0].id, JobStatus.FAILED)
+        assert store.cancel(one.job.id) is True
+        assert store.release_active(one.job.id) is True
+        store.transition(two.job.id, JobStatus.FAILED)
         event_bus.events.clear()
 
         assert store.clear_finished() == 2
-        assert job_repository.get(one[0].id) is None
-        assert job_repository.get(two[0].id) is None
+        assert job_repository.get(one.job.id) is None
+        assert job_repository.get(two.job.id) is None
         assert event_bus.events == [("cleared", 2)]
 
     def test_recover_normalizes_interrupted_jobs_in_fifo_order(
@@ -397,8 +416,8 @@ class TestDurability:
         pending = first.create("https://music.youtube.com/playlist?list=PL2")
         cancelled = first.create("https://music.youtube.com/playlist?list=PL3")
         assert active is not None and pending is not None and cancelled is not None
-        first.transition(active[0].id, JobStatus.DOWNLOADING, progress=0.7)
-        first.cancel(cancelled[0].id)
+        first.transition(active.job.id, JobStatus.DOWNLOADING, progress=0.7)
+        first.cancel(cancelled.job.id)
 
         restarted = JobStore(
             clock=clock,
@@ -409,9 +428,9 @@ class TestDurability:
         recovered = restarted.recover()
 
         assert [job.id for job in recovered] == [
-            active[0].id,
-            pending[0].id,
-            cancelled[0].id,
+            active.job.id,
+            pending.job.id,
+            cancelled.job.id,
         ]
         assert recovered[0].status == JobStatus.PENDING
         assert recovered[0].progress == 0.0
@@ -433,7 +452,7 @@ class TestJobLifecycle:
         """Created job should have all expected default fields."""
         result = store.create("https://music.youtube.com/playlist?list=PLtest")
         assert result is not None
-        job, _should_start = result
+        job = result.job
 
         assert job.id == "job-0001"
         assert job.url == "https://music.youtube.com/playlist?list=PLtest"
@@ -454,7 +473,7 @@ class TestJobLifecycle:
             audio_format=AudioCodec.MP3,
         )
         assert result is not None
-        job, _ = result
+        job = result.job
         assert job.audio_format == AudioCodec.MP3
 
     def test_create_with_max_items(self, store: JobStore) -> None:
@@ -464,7 +483,7 @@ class TestJobLifecycle:
             max_items=5,
         )
         assert result is not None
-        job, _ = result
+        job = result.job
         assert job.max_items == 5
 
     def test_create_with_no_cache(self, store: JobStore) -> None:
@@ -474,14 +493,14 @@ class TestJobLifecycle:
             no_cache=True,
         )
         assert result is not None
-        job, _ = result
+        job = result.job
         assert job.no_cache is True
 
     def test_create_defaults_to_manual_source(self, store: JobStore) -> None:
         """Created job should default to MANUAL source when not specified."""
         result = store.create("https://music.youtube.com/playlist?list=PLtest")
         assert result is not None
-        job, _ = result
+        job = result.job
         assert job.source == JobSource.MANUAL
 
     def test_create_with_scheduler_source(self, store: JobStore) -> None:
@@ -491,7 +510,7 @@ class TestJobLifecycle:
             source=JobSource.SCHEDULER,
         )
         assert result is not None
-        job, _ = result
+        job = result.job
         assert job.source == JobSource.SCHEDULER
 
     def test_source_is_retrievable_after_get(self, store: JobStore) -> None:
@@ -501,7 +520,7 @@ class TestJobLifecycle:
             source=JobSource.SCHEDULER,
         )
         assert result is not None
-        job, _ = result
+        job = result.job
 
         retrieved = store.get(job.id)
         assert retrieved is not None
@@ -511,7 +530,7 @@ class TestJobLifecycle:
         """First job created should be marked for immediate start."""
         result = store.create("https://music.youtube.com/playlist?list=PLtest")
         assert result is not None
-        _, should_start = result
+        should_start = result.should_start
         assert should_start is True
 
     def test_create_second_job_should_not_start_immediately(
@@ -522,14 +541,14 @@ class TestJobLifecycle:
         result = store.create("https://music.youtube.com/playlist?list=PL2")
 
         assert result is not None
-        _, should_start = result
+        should_start = result.should_start
         assert should_start is False
 
     def test_get_existing_job(self, store: JobStore) -> None:
         """Should return job when it exists."""
         result = store.create("https://music.youtube.com/playlist?list=PLtest")
         assert result is not None
-        created_job, _ = result
+        created_job = result.job
 
         retrieved_job = store.get(created_job.id)
         assert retrieved_job is not None
@@ -563,7 +582,7 @@ class TestJobLifecycle:
         """Should successfully delete a completed job."""
         result = store.create("https://music.youtube.com/playlist?list=PLtest")
         assert result is not None
-        job, _ = result
+        job = result.job
 
         store.transition(job.id, JobStatus.COMPLETED)
         assert store.release_active(job.id) is True
@@ -581,7 +600,7 @@ class TestJobLifecycle:
         """Should not delete jobs that are still running."""
         result = store.create("https://music.youtube.com/playlist?list=PLtest")
         assert result is not None
-        job, _ = result
+        job = result.job
 
         store.transition(job.id, JobStatus.DOWNLOADING)
 
@@ -593,7 +612,7 @@ class TestJobLifecycle:
         """Should not delete pending jobs."""
         result = store.create("https://music.youtube.com/playlist?list=PLtest")
         assert result is not None
-        job, _ = result
+        job = result.job
 
         deleted = store.delete(job.id)
         assert deleted is False
@@ -608,7 +627,7 @@ class TestJobLifecycle:
         """Should allow deletion of jobs with any finished status."""
         result = store.create("https://music.youtube.com/playlist?list=PLtest")
         assert result is not None
-        job, _ = result
+        job = result.job
 
         store.transition(job.id, status)
         assert store.release_active(job.id) is True
@@ -625,9 +644,9 @@ class TestJobLifecycle:
         r4 = store.create("https://music.youtube.com/playlist?list=PL4")
 
         assert r2 and r3 and r4
-        store.transition(r2[0].id, JobStatus.COMPLETED)
-        store.transition(r3[0].id, JobStatus.FAILED)
-        store.transition(r4[0].id, JobStatus.CANCELLED)
+        store.transition(r2.job.id, JobStatus.COMPLETED)
+        store.transition(r3.job.id, JobStatus.FAILED)
+        store.transition(r4.job.id, JobStatus.CANCELLED)
 
         count = store.clear_finished()
 
@@ -659,7 +678,7 @@ class TestJobStateTransitions:
         """Transition should update job status."""
         result = store.create("https://music.youtube.com/playlist?list=PLtest")
         assert result is not None
-        job, _ = result
+        job = result.job
 
         updated = store.transition(job.id, JobStatus.FETCHING_INFO)
 
@@ -670,7 +689,7 @@ class TestJobStateTransitions:
         """Transition should update progress when provided."""
         result = store.create("https://music.youtube.com/playlist?list=PLtest")
         assert result is not None
-        job, _ = result
+        job = result.job
 
         updated = store.transition(job.id, JobStatus.DOWNLOADING, progress=0.5)
 
@@ -683,7 +702,7 @@ class TestJobStateTransitions:
         """Transition should update content_info when provided."""
         result = store.create("https://music.youtube.com/playlist?list=PLtest")
         assert result is not None
-        job, _ = result
+        job = result.job
 
         updated = store.transition(
             job.id,
@@ -700,7 +719,7 @@ class TestJobStateTransitions:
         """Transition should update download_stats when provided."""
         result = store.create("https://music.youtube.com/playlist?list=PLtest")
         assert result is not None
-        job, _ = result
+        job = result.job
 
         updated = store.transition(
             job.id,
@@ -715,7 +734,7 @@ class TestJobStateTransitions:
         """Transition should update started_at when provided."""
         result = store.create("https://music.youtube.com/playlist?list=PLtest")
         assert result is not None
-        job, _ = result
+        job = result.job
 
         start_time = clock()
         updated = store.transition(
@@ -733,7 +752,7 @@ class TestJobStateTransitions:
         """Finishing a job should automatically set completed_at."""
         result = store.create("https://music.youtube.com/playlist?list=PLtest")
         assert result is not None
-        job, _ = result
+        job = result.job
 
         updated = store.transition(job.id, JobStatus.COMPLETED)
 
@@ -755,13 +774,15 @@ class TestJobStateTransitions:
         """Transitioning to finished status should clear active job slot."""
         result = store.create("https://music.youtube.com/playlist?list=PLtest")
         assert result is not None
-        job, should_start = result
+        job = result.job
+
+        should_start = result.should_start
         assert should_start is True
 
         # Create second job (queued)
         result2 = store.create("https://music.youtube.com/playlist?list=PL2")
         assert result2 is not None
-        _, should_start2 = result2
+        should_start2 = result2.should_start
         assert should_start2 is False
 
         # Finish first job
@@ -777,7 +798,7 @@ class TestJobStateTransitions:
         """Should successfully cancel a pending job."""
         result = store.create("https://music.youtube.com/playlist?list=PLtest")
         assert result is not None
-        job, _ = result
+        job = result.job
 
         cancelled = store.cancel(job.id)
 
@@ -790,7 +811,7 @@ class TestJobStateTransitions:
         """Should successfully cancel a running job."""
         result = store.create("https://music.youtube.com/playlist?list=PLtest")
         assert result is not None
-        job, _ = result
+        job = result.job
 
         store.transition(job.id, JobStatus.DOWNLOADING)
         cancelled = store.cancel(job.id)
@@ -804,7 +825,7 @@ class TestJobStateTransitions:
         """Cancelling a job should set completed_at."""
         result = store.create("https://music.youtube.com/playlist?list=PLtest")
         assert result is not None
-        job, _ = result
+        job = result.job
 
         store.cancel(job.id)
 
@@ -827,7 +848,7 @@ class TestJobStateTransitions:
         """Should return False when cancelling already finished job."""
         result = store.create("https://music.youtube.com/playlist?list=PLtest")
         assert result is not None
-        job, _ = result
+        job = result.job
 
         store.transition(job.id, status)
         cancelled = store.cancel(job.id)
@@ -844,7 +865,7 @@ class TestJobStateTransitions:
         """Transitioning a finished job should return it unchanged."""
         result = store.create("https://music.youtube.com/playlist?list=PLtest")
         assert result is not None
-        job, _ = result
+        job = result.job
 
         store.transition(job.id, status)
 
@@ -868,15 +889,16 @@ class TestQueueManagement:
         # Create first job (becomes active)
         r1 = store.create("https://music.youtube.com/playlist?list=PL1")
         assert r1 is not None
-        job1, should_start = r1
+        job1 = r1.job
+        should_start = r1.should_start
         assert should_start is True
 
         # Create two more jobs while first is still active (they stay pending)
         r2 = store.create("https://music.youtube.com/playlist?list=PL2")
         r3 = store.create("https://music.youtube.com/playlist?list=PL3")
         assert r2 is not None and r3 is not None
-        assert r2[1] is False  # Should not start immediately
-        assert r3[1] is False  # Should not start immediately
+        assert r2.should_start is False  # Should not start immediately
+        assert r3.should_start is False  # Should not start immediately
 
         # Complete and release first job after executor cleanup.
         store.transition(job1.id, JobStatus.COMPLETED)
@@ -897,8 +919,8 @@ class TestQueueManagement:
         """Should return None when all jobs are finished."""
         r1 = store.create("https://music.youtube.com/playlist?list=PLtest")
         assert r1 is not None
-        store.transition(r1[0].id, JobStatus.COMPLETED)
-        assert store.release_active(r1[0].id) is True
+        store.transition(r1.job.id, JobStatus.COMPLETED)
+        assert store.release_active(r1.job.id) is True
 
         next_job = store.pop_next_pending()
         assert next_job is None
@@ -910,7 +932,7 @@ class TestQueueManagement:
         # First job becomes active
         r1 = store.create("https://music.youtube.com/playlist?list=PL1")
         assert r1 is not None
-        _job1, should_start = r1
+        should_start = r1.should_start
         assert should_start is True
 
         # Second job is pending
@@ -925,7 +947,7 @@ class TestQueueManagement:
         """release_active should clear the active job slot."""
         r1 = store.create("https://music.youtube.com/playlist?list=PLtest")
         assert r1 is not None
-        job, _ = r1
+        job = r1.job
 
         released = store.release_active(job.id)
 
@@ -938,7 +960,7 @@ class TestQueueManagement:
         assert r1 and r2
 
         # job1 is active, try to release job2
-        released = store.release_active(r2[0].id)
+        released = store.release_active(r2.job.id)
 
         assert released is False
 
@@ -947,7 +969,7 @@ class TestQueueManagement:
         r1 = store.create("https://music.youtube.com/playlist?list=PL1")
         r2 = store.create("https://music.youtube.com/playlist?list=PL2")
         assert r1 and r2
-        job1, _ = r1
+        job1 = r1.job
 
         # Cancel job1 (note: cancel does NOT release active slot)
         store.cancel(job1.id)
@@ -965,7 +987,7 @@ class TestQueueManagement:
         # Create first job (becomes active)
         r1 = store.create("https://music.youtube.com/playlist?list=PL1")
         assert r1 is not None
-        job1, _ = r1
+        job1 = r1.job
 
         # Queue more jobs
         store.create("https://music.youtube.com/playlist?list=PL2")
@@ -1043,7 +1065,7 @@ class TestCapacityLimits:
         # The completed job should be gone
         assert store.get("job-0001") is None
         # New job should exist
-        assert store.get(result[0].id) is not None
+        assert store.get(result.job.id) is not None
 
     def test_pruning_multiple_finished_jobs(
         self, clock: Any, id_generator: Any, job_repository: JobRepository
@@ -1122,7 +1144,7 @@ class TestThreadSafety:
             result = store.create(f"https://music.youtube.com/playlist?list=PL{i}")
             with lock:
                 if result:
-                    results.append((result[0].id, result[1]))
+                    results.append((result.job.id, result.should_start))
                 else:
                     results.append(None)
 
@@ -1149,7 +1171,7 @@ class TestThreadSafety:
         """Concurrent transitions should not corrupt job state."""
         result = store.create("https://music.youtube.com/playlist?list=PLtest")
         assert result is not None
-        job, _ = result
+        job = result.job
 
         progress_values: list[float] = []
         lock = threading.Lock()
@@ -1182,7 +1204,7 @@ class TestThreadSafety:
         """Concurrent cancel and transition should not cause issues."""
         result = store.create("https://music.youtube.com/playlist?list=PLtest")
         assert result is not None
-        job, _ = result
+        job = result.job
 
         results: dict[str, bool | None] = {}
         lock = threading.Lock()
@@ -1219,11 +1241,11 @@ class TestThreadSafety:
         # Create second job while first is active (so it stays PENDING)
         r2 = store.create("https://music.youtube.com/playlist?list=PL2")
         assert r2 is not None
-        assert r2[1] is False  # Should NOT start immediately
+        assert r2.should_start is False  # Should NOT start immediately
 
         # Executor cleanup releases the serial worker slot.
-        store.transition(r1[0].id, JobStatus.COMPLETED)
-        assert store.release_active(r1[0].id) is True
+        store.transition(r1.job.id, JobStatus.COMPLETED)
+        assert store.release_active(r1.job.id) is True
 
         results: list[str | None] = []
         lock = threading.Lock()
@@ -1258,14 +1280,14 @@ class TestEdgeCases:
         """Should allow jobs with empty URL (validation is caller's responsibility)."""
         result = store.create("")
         assert result is not None
-        job, _ = result
+        job = result.job
         assert job.url == ""
 
     def test_multiple_transitions_same_job(self, store: JobStore) -> None:
         """Multiple status transitions should be applied correctly."""
         result = store.create("https://music.youtube.com/playlist?list=PLtest")
         assert result is not None
-        job, _ = result
+        job = result.job
 
         store.transition(job.id, JobStatus.FETCHING_INFO)
         store.transition(job.id, JobStatus.DOWNLOADING, progress=0.2)
@@ -1284,7 +1306,7 @@ class TestEdgeCases:
         """Transition should not clear fields that aren't explicitly updated."""
         result = store.create("https://music.youtube.com/playlist?list=PLtest")
         assert result is not None
-        job, _ = result
+        job = result.job
 
         # First transition sets content_info
         store.transition(
@@ -1311,7 +1333,8 @@ class TestEdgeCases:
         r2 = store.create("https://music.youtube.com/playlist?list=PL2")
         assert r1 and r2
 
-        job1, should_start = r1
+        job1 = r1.job
+        should_start = r1.should_start
         assert should_start is True
 
         # Cancel job1
@@ -1334,7 +1357,7 @@ class TestEdgeCases:
         """Consecutive gets should return the same job object."""
         result = store.create("https://music.youtube.com/playlist?list=PLtest")
         assert result is not None
-        job, _ = result
+        job = result.job
 
         job1 = store.get(job.id)
         job2 = store.get(job.id)

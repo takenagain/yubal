@@ -12,7 +12,7 @@ from yubal import AudioCodec, CancelToken, cleanup_part_files
 
 from yubal_api.domain.enums import JobSource, JobStatus, ProgressStep
 from yubal_api.domain.job import ContentInfo, Job
-from yubal_api.services.protocols import JobExecutionStore
+from yubal_api.services.protocols import JobCreateResult, JobExecutionStore
 from yubal_api.services.subscription_service import SubscriptionService
 from yubal_api.services.sync_service import SyncService
 
@@ -132,7 +132,7 @@ class JobExecutor:
         source: JobSource = JobSource.MANUAL,
         subscription_id: UUID | None = None,
         no_cache: bool = False,
-    ) -> Job | None:
+    ) -> JobCreateResult | None:
         """Create a new job and start it if ready.
 
         This is the primary entry point for job creation. It handles:
@@ -147,7 +147,7 @@ class JobExecutor:
             no_cache: Ignore existing metadata caches for this job.
 
         Returns:
-            The created Job, or None if queue is full.
+            The atomic durable enqueue outcome, or None if queue is full.
         """
         result = self._job_store.create(
             url,
@@ -160,11 +160,10 @@ class JobExecutor:
         if result is None:
             return None
 
-        job, should_start = result
-        if should_start:
-            self.start_job(job)
+        if result.should_start:
+            self.start_job(result.job)
 
-        return job
+        return result
 
     def start_job(self, job: Job) -> None:
         """Start a job as a background task.

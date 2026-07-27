@@ -13,6 +13,7 @@ from yubal_api.domain.job import Job
 from yubal_api.services.job_event_bus import JobEventBus
 from yubal_api.services.job_executor import JobExecutor
 from yubal_api.services.job_store import JobStore
+from yubal_api.services.protocols import JobCreateResult
 from yubal_api.services.sync_service import SyncResult, SyncService
 
 
@@ -32,7 +33,7 @@ class FakeJobStore:
         source: JobSource = JobSource.MANUAL,
         subscription_id: UUID | None = None,
         no_cache: bool = False,
-    ) -> tuple[Job, bool] | None:
+    ) -> JobCreateResult | None:
         job = Job(
             id="test-job",
             url=url,
@@ -42,7 +43,7 @@ class FakeJobStore:
             subscription_id=subscription_id,
             no_cache=no_cache,
         )
-        return job, True
+        return JobCreateResult(job, should_start=True)
 
     def transition(self, job_id: str, status: JobStatus, **kwargs: Any) -> Job:
         self.transitions.append((job_id, status))
@@ -100,9 +101,11 @@ class TestExecutorRecovery:
         resumed = executor.resume_pending_jobs()
 
         assert resumed is not None
-        assert resumed.id == first[0].id
-        assert executor.started_job_ids == [first[0].id]
-        assert job_store.get(second[0].id).status == JobStatus.PENDING
+        assert resumed.id == first.job.id
+        assert executor.started_job_ids == [first.job.id]
+        pending_job = job_store.get(second.job.id)
+        assert pending_job is not None
+        assert pending_job.status == JobStatus.PENDING
         assert job_store.pop_next_pending() is None
 
     def test_resume_skips_completed_failed_and_cancelled_jobs(
@@ -163,7 +166,7 @@ class TestExecutorGracefulShutdown:
         )
         executor = JobExecutor(job_store=job_store, base_path=tmp_path)
 
-        executor.start_job(active[0])
+        executor.start_job(active.job)
         await asyncio.wait_for(sync_started.wait(), timeout=1.0)
         try:
             executor.begin_shutdown()
@@ -181,8 +184,10 @@ class TestExecutorGracefulShutdown:
             await asyncio.gather(*executor._background_tasks, return_exceptions=True)
 
         assert resumed_pending is not None
-        assert resumed_pending.id == pending[0].id
-        assert job_repository.get(active[0].id).status == JobStatus.FETCHING_INFO
+        assert resumed_pending.id == pending.job.id
+        persisted_active = job_repository.get(active.job.id)
+        assert persisted_active is not None
+        assert persisted_active.status == JobStatus.FETCHING_INFO
 
     @pytest.mark.asyncio
     async def test_shutdown_before_task_registration_skips_external_work(
@@ -213,15 +218,17 @@ class TestExecutorGracefulShutdown:
         )
         executor = JobExecutor(job_store=job_store, base_path=tmp_path)
 
-        executor.start_job(active[0])
+        executor.start_job(active.job)
         executor.begin_shutdown()
         await asyncio.gather(*executor._background_tasks, return_exceptions=True)
 
         assert external_work_calls == 0
         resumed_active = job_store.pop_next_pending()
         assert resumed_active is not None
-        assert resumed_active.id == active[0].id
-        assert job_store.get(pending[0].id).status == JobStatus.PENDING
+        assert resumed_active.id == active.job.id
+        pending_job = job_store.get(pending.job.id)
+        assert pending_job is not None
+        assert pending_job.status == JobStatus.PENDING
         assert job_store.pop_next_pending() is None
 
     @pytest.mark.asyncio
@@ -258,18 +265,22 @@ class TestExecutorGracefulShutdown:
             job_timeout=0.01,
         )
 
-        executor.start_job(active[0])
+        executor.start_job(active.job)
         await asyncio.wait_for(sync_started.wait(), timeout=1.0)
         executor.begin_shutdown()
 
         await asyncio.gather(*executor._background_tasks, return_exceptions=True)
-        assert job_repository.get(active[0].id).status == JobStatus.FETCHING_INFO
+        persisted_active = job_repository.get(active.job.id)
+        assert persisted_active is not None
+        assert persisted_active.status == JobStatus.FETCHING_INFO
         job_store.recover()
         resumed_active = job_store.pop_next_pending()
 
         assert resumed_active is not None
-        assert resumed_active.id == active[0].id
-        assert job_store.get(pending[0].id).status == JobStatus.PENDING
+        assert resumed_active.id == active.job.id
+        pending_job = job_store.get(pending.job.id)
+        assert pending_job is not None
+        assert pending_job.status == JobStatus.PENDING
 
     @pytest.mark.asyncio
     async def test_bounded_drain_does_not_cancel_worker_when_wait_times_out(
@@ -306,7 +317,7 @@ class TestExecutorGracefulShutdown:
         )
         executor = JobExecutor(job_store=job_store, base_path=tmp_path)
 
-        executor.start_job(active[0])
+        executor.start_job(active.job)
         await asyncio.wait_for(worker_started.wait(), timeout=1.0)
         executor.begin_shutdown()
         try:

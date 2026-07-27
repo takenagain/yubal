@@ -64,6 +64,7 @@ class JobCreatedResponse(BaseModel):
 
     id: str
     message: Literal["Job created"] = "Job created"
+    deduplicated: bool = False
 
 
 class ClearJobsResponse(BaseModel):

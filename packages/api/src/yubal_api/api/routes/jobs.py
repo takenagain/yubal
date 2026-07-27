@@ -55,14 +55,14 @@ async def create_job(
 
     Jobs are queued and executed sequentially. Returns 409 if queue is full.
     """
-    job = job_executor.create_and_start_job(
+    result = job_executor.create_and_start_job(
         request.url, request.max_items, no_cache=request.no_cache
     )
 
-    if job is None:
+    if result is None:
         raise QueueFullError()
 
-    return JobCreatedResponse(id=job.id)
+    return JobCreatedResponse(id=result.job.id, deduplicated=result.deduplicated)
 
 
 @router.get("")

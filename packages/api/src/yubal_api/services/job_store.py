@@ -15,7 +15,7 @@ from yubal_api.domain.enums import JobSource, JobStatus
 from yubal_api.domain.job import ContentInfo, Job
 from yubal_api.domain.types import Clock, IdGenerator
 from yubal_api.services.job_event_bus import JobEventBus
-from yubal_api.services.protocols import JobStoreRepository
+from yubal_api.services.protocols import JobCreateResult, JobStoreRepository
 
 logger = logging.getLogger(__name__)
 
@@ -67,7 +67,7 @@ class JobStore:
         source: JobSource = JobSource.MANUAL,
         subscription_id: UUID | None = None,
         no_cache: bool = False,
-    ) -> tuple[Job, bool] | None:
+    ) -> JobCreateResult | None:
         """Durably append a job, or return an existing subscription job.
 
         The returned boolean only claims the in-process active slot.  Callers
@@ -97,7 +97,7 @@ class JobStore:
             job, created, pruned_job_ids = persisted
             if not created:
                 self._jobs[job.id] = job
-                return job, False
+                return JobCreateResult(job, should_start=False, deduplicated=True)
 
             should_start = self._active_job_id is None
             for pruned_job_id in pruned_job_ids:
@@ -107,7 +107,7 @@ class JobStore:
                 self._active_job_id = job.id
 
             self._event_bus.emit_created(job)
-            return job, should_start
+            return JobCreateResult(job, should_start=should_start)
 
     def get(self, job_id: str) -> Job | None:
         """Get a job from the synchronized in-memory view."""

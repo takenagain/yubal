@@ -48,3 +48,4 @@ class SyncResponse(BaseModel):
     """Response for sync operations."""
 
     job_ids: list[str]
+    deduplicated: bool = False

@@ -30,8 +30,8 @@ async def sync_all_subscriptions(
     no_cache: bool = False,
 ) -> SyncResponse:
     """Sync all enabled subscriptions."""
-    job_ids = scheduler.sync_all(no_cache=no_cache)
-    return SyncResponse(job_ids=job_ids)
+    result = scheduler.sync_all(no_cache=no_cache)
+    return SyncResponse(job_ids=result.job_ids, deduplicated=result.deduplicated)
 
 
 # =============================================================================
@@ -95,7 +95,7 @@ async def sync_subscription(
     service.get(
         subscription_id
     )  # Validates existence, raises SubscriptionNotFoundError
-    job_id = scheduler.sync_subscription(subscription_id, no_cache=no_cache)
-    if job_id is None:
+    result = scheduler.sync_subscription(subscription_id, no_cache=no_cache)
+    if result is None:
         raise QueueFullError()
-    return SyncResponse(job_ids=[job_id])
+    return SyncResponse(job_ids=result.job_ids, deduplicated=result.deduplicated)

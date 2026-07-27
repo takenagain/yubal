@@ -1,5 +1,6 @@
 """Service protocols for dependency injection."""
 
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Protocol
 from uuid import UUID
@@ -9,6 +10,15 @@ from yubal import AudioCodec, PhaseStats
 from yubal_api.db.subscription import Subscription, SubscriptionFields, SubscriptionType
 from yubal_api.domain.enums import JobSource, JobStatus
 from yubal_api.domain.job import ContentInfo, Job
+
+
+@dataclass(frozen=True)
+class JobCreateResult:
+    """Atomic outcome of appending or reusing a durable job."""
+
+    job: Job
+    should_start: bool
+    deduplicated: bool = False
 
 
 class JobStoreRepository(Protocol):
@@ -56,11 +66,11 @@ class JobExecutionStore(Protocol):
         source: JobSource = JobSource.MANUAL,
         subscription_id: UUID | None = None,
         no_cache: bool = False,
-    ) -> tuple[Job, bool] | None:
+    ) -> JobCreateResult | None:
         """Create a new job.
 
         Returns:
-            Tuple of (job, should_start) or None if queue is full.
+            Durable creation outcome or None if queue is full.
         """
         ...
 

@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from uuid import UUID
 
@@ -15,6 +16,14 @@ from yubal_api.services.subscription_service import SubscriptionService
 from yubal_api.settings import Settings
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class SubscriptionSyncResult:
+    """Atomic outcomes from creating or reusing subscription jobs."""
+
+    job_ids: list[str]
+    deduplicated: bool = False
 
 
 class Scheduler:
@@ -110,43 +119,55 @@ class Scheduler:
         subscriptions: list[Subscription],
         *,
         no_cache: bool = False,
-    ) -> list[str]:
+    ) -> SubscriptionSyncResult:
         """Create sync jobs for given subscriptions."""
         job_ids: list[str] = []
+        deduplicated: list[bool] = []
         for subscription in subscriptions:
             try:
-                job = self._job_executor.create_and_start_job(
+                result = self._job_executor.create_and_start_job(
                     subscription.url,
                     subscription.max_items,
                     JobSource.SCHEDULER,
                     subscription.id,
                     no_cache,
                 )
-                if job is None:
+                if result is None:
                     logger.warning(
                         "Could not create job for %s (queue full)",
                         subscription.name,
                     )
                     continue
 
-                job_ids.append(job.id)
-                self._subscription_service.update(
-                    subscription.id,
-                    {"last_synced_at": datetime.now(UTC)},
-                )
-                logger.info(
-                    "Created sync job %s for %s",
-                    job.id[:8],
-                    subscription.name,
-                )
+                job_ids.append(result.job.id)
+                deduplicated.append(result.deduplicated)
+                if result.deduplicated:
+                    logger.info(
+                        "Reused sync job %s for %s",
+                        result.job.id[:8],
+                        subscription.name,
+                    )
+                else:
+                    self._subscription_service.update(
+                        subscription.id,
+                        {"last_synced_at": datetime.now(UTC)},
+                    )
+                    logger.info(
+                        "Created sync job %s for %s",
+                        result.job.id[:8],
+                        subscription.name,
+                    )
             except Exception:
                 logger.exception(
                     "Failed to create job for %s",
                     subscription.name,
                 )
-        return job_ids
+        return SubscriptionSyncResult(
+            job_ids=job_ids,
+            deduplicated=bool(deduplicated) and all(deduplicated),
+        )
 
-    async def _sync_all_enabled(self) -> list[str]:
+    async def _sync_all_enabled(self) -> SubscriptionSyncResult:
         """Sync all enabled subscriptions (async wrapper)."""
         return self._create_jobs_for_subscriptions(
             self._subscription_service.list(enabled=True)
@@ -154,18 +175,18 @@ class Scheduler:
 
     def sync_subscription(
         self, subscription_id: UUID, *, no_cache: bool = False
-    ) -> str | None:
-        """Create sync job for a single subscription. Returns job_id or None."""
+    ) -> SubscriptionSyncResult | None:
+        """Create or reuse a sync job for one subscription."""
         try:
             subscription = self._subscription_service.get(subscription_id)
         except SubscriptionNotFoundError:
             return None
 
-        job_ids = self._create_jobs_for_subscriptions([subscription], no_cache=no_cache)
-        return job_ids[0] if job_ids else None
+        result = self._create_jobs_for_subscriptions([subscription], no_cache=no_cache)
+        return result if result.job_ids else None
 
-    def sync_all(self, *, no_cache: bool = False) -> list[str]:
-        """Create sync jobs for all enabled subscriptions. Returns job_ids."""
+    def sync_all(self, *, no_cache: bool = False) -> SubscriptionSyncResult:
+        """Create or reuse sync jobs for all enabled subscriptions."""
         return self._create_jobs_for_subscriptions(
             self._subscription_service.list(enabled=True), no_cache=no_cache
         )

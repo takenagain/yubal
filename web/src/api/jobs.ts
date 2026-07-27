@@ -27,7 +27,7 @@ export async function createJob(
   maxItems?: number,
 ): Promise<CreateJobResult> {
   const { data, error, response } = await api.POST("/jobs", {
-    body: { url, max_items: maxItems },
+    body: { url, max_items: maxItems, no_cache: false },
   });
 
   if (error) {

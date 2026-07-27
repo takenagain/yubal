@@ -1,7 +1,12 @@
 """Tests for API schemas."""
 
 import pytest
-from yubal_api.schemas.jobs import CreateJobRequest, validate_youtube_music_url
+from yubal_api.schemas.jobs import (
+    CreateJobRequest,
+    JobCreatedResponse,
+    validate_youtube_music_url,
+)
+from yubal_api.schemas.subscriptions import SyncResponse
 
 
 class TestValidateYouTubeMusicUrl:
@@ -91,3 +96,21 @@ class TestValidateYouTubeMusicUrl:
             no_cache=True,
         )
         assert request.no_cache is True
+
+
+def test_job_created_response_defaults_to_not_deduplicated() -> None:
+    """Existing clients receive the compatible false default on a new job."""
+    response = JobCreatedResponse(id="job-1")
+
+    assert response.model_dump() == {
+        "id": "job-1",
+        "message": "Job created",
+        "deduplicated": False,
+    }
+
+
+def test_sync_response_defaults_to_not_deduplicated() -> None:
+    """Existing sync responses retain job IDs while adding a false default."""
+    response = SyncResponse(job_ids=["job-1"])
+
+    assert response.model_dump() == {"job_ids": ["job-1"], "deduplicated": False}
