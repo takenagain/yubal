@@ -347,7 +347,8 @@ def test_successful_result_can_explicitly_clear_old_audio_facts(
 
 
 @pytest.mark.parametrize(
-    "output_path", ["", ".", "/library/track.opus", "../track.opus"]
+    "output_path",
+    ["", ".", "/library/track.opus", "../track.opus", "C:track.opus"],
 )
 def test_catalog_input_rejects_non_relative_output_path_atomically(
     track_repository: TrackRepository, output_path: str
@@ -366,7 +367,8 @@ def test_catalog_input_rejects_non_relative_output_path_atomically(
 
 
 @pytest.mark.parametrize(
-    "output_path", ["", ".", "/library/track.opus", "a/../track.opus"]
+    "output_path",
+    ["", ".", "/library/track.opus", "a/../track.opus", "C:track.opus"],
 )
 def test_result_updates_reject_non_relative_output_path_without_losing_facts(
     track_repository: TrackRepository, output_path: str

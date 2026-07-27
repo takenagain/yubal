@@ -350,6 +350,7 @@ class TrackRepository:
             or posix_path.is_absolute()
             or windows_path.is_absolute()
             or bool(windows_path.root)
+            or bool(windows_path.drive)
             or any(component in {".", ".."} for component in components)
         ):
             raise ValueError("output_path must be a non-empty library-relative path")
