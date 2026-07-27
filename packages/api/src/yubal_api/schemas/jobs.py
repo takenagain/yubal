@@ -8,6 +8,11 @@ from yubal import is_supported_url
 from yubal_api.domain.job import Job
 
 
+def _omit_schema_default(schema: dict[str, object]) -> None:
+    """Keep a server default out of the generated client request contract."""
+    schema.pop("default", None)
+
+
 def validate_youtube_music_url(url: str) -> str:
     """Validate that the URL is supported by yubal.
 
@@ -50,6 +55,7 @@ class CreateJobRequest(BaseModel):
     no_cache: bool = Field(
         default=False,
         description="Ignore existing metadata caches and refresh from upstream",
+        json_schema_extra=_omit_schema_default,
     )
 
 

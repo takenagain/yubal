@@ -114,3 +114,10 @@ def test_sync_response_defaults_to_not_deduplicated() -> None:
     response = SyncResponse(job_ids=["job-1"])
 
     assert response.model_dump() == {"job_ids": ["job-1"], "deduplicated": False}
+
+
+def test_create_job_no_cache_schema_omits_its_runtime_default() -> None:
+    """Clients may omit no_cache while the server keeps its false default."""
+    property_schema = CreateJobRequest.model_json_schema()["properties"]["no_cache"]
+
+    assert "default" not in property_schema

@@ -466,9 +466,8 @@ export interface components {
             /**
              * No Cache
              * @description Ignore existing metadata caches and refresh from upstream
-             * @default false
              */
-            no_cache: boolean;
+            no_cache?: boolean;
         };
         /**
          * ErrorResponse
