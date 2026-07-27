@@ -2,6 +2,7 @@
 /config/
 /.env
 /.private/
+/.worktrees/
 
 __pycache__/
 *.tsbuildinfo
