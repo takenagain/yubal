@@ -452,6 +452,7 @@ class _SyncWorkflow:
         for progress in downloader.download_playlist(self.url, self.cancel_token):
             self._handle_progress(progress)
 
+        self._finalize_extraction()
         return self._build_result(downloader)
 
     def _create_downloader(self) -> PlaylistDownloadService:
@@ -532,6 +533,15 @@ class _SyncWorkflow:
         )
 
         if should_update:
+            self._update_content_info_complete()
+
+    def _finalize_extraction(self) -> None:
+        """Finalize content when metadata-only extraction has no following phase."""
+        if (
+            self.playlist_info is not None
+            and self.tracks
+            and (self.content_info is None or self.content_info.track_count is None)
+        ):
             self._update_content_info_complete()
 
     def _handle_extraction(

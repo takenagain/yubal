@@ -16,6 +16,7 @@ from yubal.utils.filename import (
     build_track_path,
     clean_filename,
     format_playlist_filename,
+    plan_track_output_path,
 )
 from yubal.utils.url import is_single_track_url, parse_playlist_id, parse_video_id
 
@@ -32,5 +33,6 @@ __all__ = [
     "is_single_track_url",
     "parse_playlist_id",
     "parse_video_id",
+    "plan_track_output_path",
     "write_playlist_cover",
 ]

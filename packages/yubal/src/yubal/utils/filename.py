@@ -1,11 +1,26 @@
 """Filename sanitization utilities for safe filesystem paths."""
 
 from pathlib import Path
+from typing import Protocol
 
 from pathvalidate import sanitize_filename
 from unidecode import unidecode
 
+from yubal.models.enums import MatchResult
+
 MAX_PATH_COMPONENT_BYTES = 240
+
+
+class TrackPathMetadata(Protocol):
+    """Metadata surface required to plan a track's normal output path."""
+
+    match_result: MatchResult
+    primary_album_artist: str
+    title: str
+    video_id: str
+    year: str | None
+    album: str
+    track_number: int | None
 
 
 def _truncate_utf8(s: str, max_bytes: int) -> str:
@@ -245,3 +260,39 @@ def build_unofficial_track_path(
     return _build_flat_track_path(
         base, "_Unofficial", artist, title, video_id, ascii_filenames=ascii_filenames
     )
+
+
+def plan_track_output_path(
+    base: Path,
+    track: TrackPathMetadata,
+    *,
+    ascii_filenames: bool = False,
+) -> Path:
+    """Plan the extension-free path shared by downloads and local discovery."""
+    match track.match_result:
+        case MatchResult.UNMATCHED:
+            return build_unmatched_track_path(
+                base=base,
+                artist=track.primary_album_artist,
+                title=track.title,
+                video_id=track.video_id or "unknown",
+                ascii_filenames=ascii_filenames,
+            )
+        case MatchResult.UNOFFICIAL:
+            return build_unofficial_track_path(
+                base=base,
+                artist=track.primary_album_artist,
+                title=track.title,
+                video_id=track.video_id or "unknown",
+                ascii_filenames=ascii_filenames,
+            )
+        case MatchResult.MATCHED:
+            return build_track_path(
+                base=base,
+                artist=track.primary_album_artist,
+                year=track.year,
+                album=track.album,
+                track_number=track.track_number,
+                title=track.title,
+                ascii_filenames=ascii_filenames,
+            )

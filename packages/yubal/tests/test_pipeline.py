@@ -11,7 +11,13 @@ import pytest
 from yubal.config import DownloadConfig, PlaylistDownloadConfig
 from yubal.exceptions import CancellationError
 from yubal.models.cancel import CancelToken
-from yubal.models.enums import ContentKind, DownloadStatus, SkipReason, VideoType
+from yubal.models.enums import (
+    ContentKind,
+    DownloadStatus,
+    MatchResult,
+    SkipReason,
+    VideoType,
+)
 from yubal.models.progress import DownloadProgress, ExtractProgress
 from yubal.models.results import DownloadResult
 from yubal.models.track import PlaylistInfo, TrackMetadata
@@ -373,21 +379,207 @@ class TestCatalogCallbacks:
                 )
             )
         )
-        extracted: list[tuple[TrackMetadata, ...]] = []
+        events: list[tuple[str, object]] = []
 
         service = PlaylistDownloadService(
             config=config,
             client=MagicMock(),
             extractor=extractor,
-            on_extracted=lambda tracks: extracted.append(tuple(tracks)),
+            on_extracted=lambda tracks: events.append(("extracted", tuple(tracks))),
+            on_result=lambda result: events.append(("result", result)),
         )
         progress = list(
             service.download_playlist("https://music.youtube.com/playlist?list=test")
         )
 
         assert [item.phase for item in progress] == ["extracting"]
-        assert extracted == [(single_track_metadata,)]
-        assert service.get_result() is not None
+        assert events == [("extracted", (single_track_metadata,))]
+        result = service.get_result()
+        assert result is not None
+        assert result.download_results == []
+
+    @pytest.mark.parametrize(
+        ("updates", "ascii_filenames", "relative_path"),
+        [
+            (
+                {},
+                False,
+                Path("The Kid LAROI/2025 - A COLD PLAY/01 - A COLD PLAY.opus"),
+            ),
+            (
+                {
+                    "source_video_id": "unmatched",
+                    "atv_video_id": None,
+                    "match_result": MatchResult.UNMATCHED,
+                },
+                False,
+                Path("_Unmatched/The Kid LAROI - A COLD PLAY [unmatched].opus"),
+            ),
+            (
+                {
+                    "source_video_id": "unofficial",
+                    "atv_video_id": None,
+                    "match_result": MatchResult.UNOFFICIAL,
+                },
+                False,
+                Path("_Unofficial/The Kid LAROI - A COLD PLAY [unofficial].opus"),
+            ),
+            (
+                {
+                    "title": "Jóga",
+                    "album": "Homogenic",
+                    "album_artists": ["Björk"],
+                    "year": "1997",
+                    "track_number": 2,
+                },
+                True,
+                Path("Bjork/1997 - Homogenic/02 - Joga.opus"),
+            ),
+        ],
+    )
+    def test_metadata_only_reports_existing_files_using_normal_path_plan(
+        self,
+        single_track_metadata: TrackMetadata,
+        single_track_playlist_info: PlaylistInfo,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        updates: dict[str, object],
+        ascii_filenames: bool,
+        relative_path: Path,
+    ) -> None:
+        """Local catalog matches emit real skip results after membership."""
+
+        class UnexpectedService:
+            def __init__(self, *_args: object, **_kwargs: object) -> None:
+                raise AssertionError("metadata-only work constructed a media service")
+
+        for dependency in (
+            "DownloadService",
+            "PlaylistArtifactsService",
+            "ReplayGainService",
+        ):
+            monkeypatch.setattr(
+                f"yubal.services.playlist_download_service.{dependency}",
+                UnexpectedService,
+            )
+
+        track = single_track_metadata.model_copy(update=updates)
+        expected = tmp_path / relative_path
+        expected.parent.mkdir(parents=True)
+        expected.write_bytes(b"fixture audio")
+        extractor = MagicMock(
+            extract=MagicMock(
+                return_value=iter(
+                    [
+                        ExtractProgress(
+                            current=1,
+                            total=1,
+                            playlist_total=1,
+                            skipped_by_reason={},
+                            track=track,
+                            playlist_info=single_track_playlist_info,
+                        )
+                    ]
+                )
+            )
+        )
+        events: list[tuple[str, object]] = []
+        service = PlaylistDownloadService(
+            config=PlaylistDownloadConfig(
+                download=DownloadConfig(
+                    base_path=tmp_path,
+                    ascii_filenames=ascii_filenames,
+                ),
+                metadata_only=True,
+                apply_replaygain=True,
+            ),
+            client=MagicMock(),
+            extractor=extractor,
+            on_extracted=lambda tracks: events.append(("extracted", tuple(tracks))),
+            on_result=lambda result: events.append(("result", result)),
+        )
+
+        list(service.download_playlist("https://music.youtube.com/playlist?list=test"))
+
+        assert events[0] == ("extracted", (track,))
+        result_event = events[1]
+        assert result_event[0] == "result"
+        result = cast(DownloadResult, result_event[1])
+        assert result == DownloadResult(
+            track=track,
+            status=DownloadStatus.SKIPPED,
+            output_path=expected,
+            video_id_used=track.video_id,
+            skip_reason=SkipReason.FILE_EXISTS,
+        )
+        final = service.get_result()
+        assert final is not None
+        assert final.download_results == [result]
+
+    @pytest.mark.parametrize(
+        "unsafe_kind", ["file_symlink", "parent_symlink", "directory"]
+    )
+    def test_metadata_only_rejects_non_regular_or_escaped_planned_paths(
+        self,
+        single_track_metadata: TrackMetadata,
+        single_track_playlist_info: PlaylistInfo,
+        tmp_path: Path,
+        unsafe_kind: str,
+    ) -> None:
+        """Catalog discovery never trusts symlinks, escapes, or directories."""
+        track = single_track_metadata.model_copy(
+            update={
+                "source_video_id": "unmatched",
+                "atv_video_id": None,
+                "match_result": MatchResult.UNMATCHED,
+            }
+        )
+        relative = Path("_Unmatched/The Kid LAROI - A COLD PLAY [unmatched].opus")
+        expected = tmp_path / relative
+        outside = tmp_path.parent / f"outside-{unsafe_kind}"
+        outside.mkdir()
+        if unsafe_kind == "file_symlink":
+            expected.parent.mkdir()
+            target = outside / "song.opus"
+            target.write_bytes(b"outside")
+            expected.symlink_to(target)
+        elif unsafe_kind == "parent_symlink":
+            target = outside / expected.name
+            target.write_bytes(b"outside")
+            expected.parent.symlink_to(outside, target_is_directory=True)
+        else:
+            expected.mkdir(parents=True)
+
+        extractor = MagicMock(
+            extract=MagicMock(
+                return_value=iter(
+                    [
+                        ExtractProgress(
+                            current=1,
+                            total=1,
+                            playlist_total=1,
+                            skipped_by_reason={},
+                            track=track,
+                            playlist_info=single_track_playlist_info,
+                        )
+                    ]
+                )
+            )
+        )
+        results: list[DownloadResult] = []
+        service = PlaylistDownloadService(
+            config=PlaylistDownloadConfig(
+                download=DownloadConfig(base_path=tmp_path),
+                metadata_only=True,
+            ),
+            client=MagicMock(),
+            extractor=extractor,
+            on_result=results.append,
+        )
+
+        list(service.download_playlist("https://music.youtube.com/playlist?list=test"))
+
+        assert results == []
 
     def test_extraction_callback_never_runs_after_partial_extraction_error(
         self,

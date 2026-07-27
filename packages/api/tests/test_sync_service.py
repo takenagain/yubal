@@ -3,7 +3,11 @@
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from yubal import AudioCodec, DownloadConfig
+from yubal import AudioCodec, CancelToken, DownloadConfig
+from yubal.models.enums import ContentKind, VideoType
+from yubal.models.progress import ExtractProgress, PlaylistProgress
+from yubal.models.results import PlaylistDownloadResult
+from yubal.models.track import PlaylistInfo, TrackMetadata
 from yubal_api.services.sync_service import SyncCallbacks, SyncService
 
 
@@ -139,3 +143,65 @@ class TestSyncServiceAudioQuality:
             )
 
         assert mock_create.call_args.args[0].metadata_only is True
+
+    def test_metadata_only_finalizes_content_after_short_last_extraction_progress(
+        self, tmp_path: Path
+    ) -> None:
+        """A skipped playlist tail cannot leave catalog content_info preliminary."""
+        track = TrackMetadata(
+            source_video_id="source",
+            atv_video_id="canonical",
+            title="Song",
+            artists=["Artist"],
+            album="Album",
+            album_artists=["Album Artist"],
+            track_number=1,
+            year="2026",
+            video_type=VideoType.ATV,
+        )
+        playlist = PlaylistInfo(
+            playlist_id="playlist",
+            title="Partial source",
+            author="Owner",
+            kind=ContentKind.PLAYLIST,
+        )
+        extract_progress = ExtractProgress(
+            current=1,
+            total=3,
+            playlist_total=3,
+            skipped_by_reason={},
+            track=track,
+            playlist_info=playlist,
+        )
+
+        with patch(
+            "yubal_api.services.sync_service.create_playlist_downloader"
+        ) as mock_create:
+            downloader = MagicMock()
+            downloader.download_playlist.return_value = iter(
+                [
+                    PlaylistProgress(
+                        phase="extracting",
+                        current=1,
+                        total=3,
+                        extract_progress=extract_progress,
+                    )
+                ]
+            )
+            downloader.get_result.return_value = PlaylistDownloadResult(
+                playlist_info=playlist,
+                download_results=[],
+            )
+            mock_create.return_value = downloader
+
+            result = SyncService(tmp_path).run(
+                "https://music.youtube.com/playlist?list=partial",
+                None,
+                CancelToken(),
+                metadata_only=True,
+            )
+
+        assert result.success is True
+        assert result.content_info is not None
+        assert result.content_info.track_count == 1
+        assert result.content_info.artist == "Owner"

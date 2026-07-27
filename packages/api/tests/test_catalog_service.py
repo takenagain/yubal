@@ -4,13 +4,17 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 from uuid import UUID
 
 import pytest
 from sqlalchemy.engine import Engine
+from yubal.config import DownloadConfig, PlaylistDownloadConfig
 from yubal.models.enums import DownloadStatus, SkipReason, VideoType
+from yubal.models.progress import ExtractProgress
 from yubal.models.results import DownloadResult
-from yubal.models.track import TrackMetadata
+from yubal.models.track import PlaylistInfo, TrackMetadata
+from yubal.services.playlist_download_service import PlaylistDownloadService
 from yubal_api.db.subscription import Subscription, SubscriptionType
 from yubal_api.db.subscription_repository import SubscriptionRepository
 from yubal_api.db.track_repository import TrackRepository
@@ -153,6 +157,82 @@ def test_success_and_skip_existing_record_relative_path_and_quality(
         recorded.sample_rate_hz,
         recorded.channels,
     ) == ("downloaded", "Artist/Song.opus", "opus", 192.4, 48_000, 2)
+
+
+def test_metadata_only_existing_file_callback_records_path_and_quality(
+    make_catalog_service: Callable[[Callable[[Path], AudioProperties]], CatalogService],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Core local matching reaches the API catalog's final path/quality boundary."""
+    service = make_catalog_service(measured_audio)
+    track = metadata("source", atv_video_id="canonical").model_copy(
+        update={"track_number": 1}
+    )
+    playlist = PlaylistInfo(playlist_id="catalog", title="Catalog")
+    output = tmp_path / "library" / "Album Artist" / "2024 - Album" / "01 - Song.opus"
+    output.parent.mkdir(parents=True)
+    output.write_bytes(b"fixture audio")
+    extractor = MagicMock(
+        extract=MagicMock(
+            return_value=iter(
+                [
+                    ExtractProgress(
+                        current=1,
+                        total=1,
+                        playlist_total=1,
+                        skipped_by_reason={},
+                        track=track,
+                        playlist_info=playlist,
+                    )
+                ]
+            )
+        )
+    )
+
+    class UnexpectedService:
+        def __init__(self, *_args: object, **_kwargs: object) -> None:
+            raise AssertionError("catalog matching constructed a media service")
+
+    for dependency in (
+        "DownloadService",
+        "PlaylistArtifactsService",
+        "ReplayGainService",
+    ):
+        monkeypatch.setattr(
+            f"yubal.services.playlist_download_service.{dependency}",
+            UnexpectedService,
+        )
+
+    def record_result(result: DownloadResult) -> None:
+        service.record_result(result)
+
+    pipeline = PlaylistDownloadService(
+        config=PlaylistDownloadConfig(
+            download=DownloadConfig(base_path=tmp_path / "library"),
+            metadata_only=True,
+        ),
+        client=MagicMock(),
+        extractor=extractor,
+        on_extracted=lambda tracks: service.replace_membership(SUBSCRIPTION_ID, tracks),
+        on_result=record_result,
+    )
+
+    list(pipeline.download_playlist("https://music.youtube.com/playlist?list=catalog"))
+
+    recorded = service.get("canonical")
+    assert recorded is not None
+    assert (
+        recorded.download_status,
+        recorded.output_path,
+        recorded.codec,
+        recorded.bitrate_kbps,
+    ) == (
+        "downloaded",
+        "Album Artist/2024 - Album/01 - Song.opus",
+        "opus",
+        192.4,
+    )
 
 
 def test_failed_result_uses_canonical_id_and_preserves_previous_audio_facts(

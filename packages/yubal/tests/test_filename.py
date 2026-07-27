@@ -9,6 +9,7 @@ from yubal.utils.filename import (
     build_unofficial_track_path,
     clean_filename,
     format_playlist_filename,
+    plan_track_output_path,
 )
 
 
@@ -327,6 +328,28 @@ class TestBuildTrackPathAsciiMode:
             title="Jóga",
         )
         assert result == Path("/music/Björk/1997 - Homogenic/02 - Jóga")
+
+
+def test_shared_track_path_plan_matches_normal_download_layout() -> None:
+    """Media downloads and metadata-only discovery use one pure path planner."""
+    from yubal.models.enums import MatchResult
+    from yubal.models.track import TrackMetadata
+
+    track = TrackMetadata(
+        source_video_id="source",
+        atv_video_id="canonical",
+        title="Jóga",
+        artists=["Björk"],
+        album="Homogenic",
+        album_artists=["Björk"],
+        track_number=2,
+        year="1997",
+        match_result=MatchResult.MATCHED,
+    )
+
+    assert plan_track_output_path(Path("/music"), track, ascii_filenames=True) == Path(
+        "/music/Bjork/1997 - Homogenic/02 - Joga"
+    )
 
 
 class TestBuildUnmatchedTrackPathAsciiMode:

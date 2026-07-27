@@ -68,9 +68,11 @@ class RecordingStartExecutor(JobExecutor):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.started_job_ids: list[str] = []
+        self.started_jobs: list[Job] = []
 
     def start_job(self, job: Job) -> None:
         self.started_job_ids.append(job.id)
+        self.started_jobs.append(job)
 
 
 def make_durable_store(
@@ -155,6 +157,47 @@ class TestExecutorRecovery:
         assert resumed is not None
         assert resumed.mode is JobMode.CATALOG
 
+    def test_recovery_dispatches_catalog_before_follow_up_download(
+        self,
+        clock: Any,
+        id_generator: Any,
+        job_repository: JobRepository,
+        make_job: Any,
+        tmp_path: Any,
+    ) -> None:
+        """Executor recovery preserves both modes and their durable serial order."""
+        subscription_id = UUID(int=503)
+        catalog = job_repository.create(
+            make_job(
+                id="catalog",
+                subscription_id=subscription_id,
+                mode=JobMode.CATALOG,
+                status=JobStatus.FETCHING_INFO,
+            )
+        )
+        download = job_repository.create(
+            make_job(
+                id="download",
+                subscription_id=subscription_id,
+                mode=JobMode.DOWNLOAD,
+            )
+        )
+        store = make_durable_store(clock, id_generator, job_repository)
+        store.recover()
+        executor = RecordingStartExecutor(job_store=store, base_path=tmp_path)
+
+        assert executor.resume_pending_jobs() is not None
+        assert [(job.id, job.mode) for job in executor.started_jobs] == [
+            (catalog.id, JobMode.CATALOG)
+        ]
+        store.transition(catalog.id, JobStatus.COMPLETED)
+        assert store.release_active(catalog.id) is True
+        assert executor.resume_pending_jobs() is not None
+        assert [(job.id, job.mode) for job in executor.started_jobs] == [
+            (catalog.id, JobMode.CATALOG),
+            (download.id, JobMode.DOWNLOAD),
+        ]
+
 
 class TestCatalogJobCreation:
     """Subscription catalog intents retain durable source metadata."""
@@ -179,6 +222,122 @@ class TestCatalogJobCreation:
         assert created.job.max_items == 500
         assert created.job.source is JobSource.MANUAL
         assert created.job.subscription_id == generated.id
+
+    def test_catalog_request_reuses_existing_download(
+        self,
+        clock: Any,
+        id_generator: Any,
+        job_repository: JobRepository,
+        tmp_path: Any,
+    ) -> None:
+        """Executor catalog creation cannot weaken an existing download intent."""
+        store = make_durable_store(clock, id_generator, job_repository)
+        executor = RecordingStartExecutor(job_store=store, base_path=tmp_path)
+        subscription = Subscription(
+            id=UUID(int=501),
+            type=SubscriptionType.PLAYLIST,
+            url="https://music.youtube.com/playlist?list=501",
+            name="Existing download",
+        )
+        download = executor.create_and_start_job(
+            subscription.url,
+            subscription_id=subscription.id,
+            mode=JobMode.DOWNLOAD,
+        )
+
+        catalog = executor.create_catalog_job(subscription)
+
+        assert download is not None and catalog is not None
+        assert catalog.deduplicated is True
+        assert catalog.job.id == download.job.id
+        assert catalog.job.mode is JobMode.DOWNLOAD
+        assert executor.started_job_ids == [download.job.id]
+
+    def test_active_catalog_retains_one_follow_up_download(
+        self,
+        clock: Any,
+        id_generator: Any,
+        job_repository: JobRepository,
+        tmp_path: Any,
+    ) -> None:
+        """Executor queues stronger download intent behind claimed catalog work."""
+        store = make_durable_store(clock, id_generator, job_repository)
+        executor = RecordingStartExecutor(job_store=store, base_path=tmp_path)
+        subscription = Subscription(
+            id=UUID(int=502),
+            type=SubscriptionType.PLAYLIST,
+            url="https://music.youtube.com/playlist?list=502",
+            name="Active catalog",
+        )
+        catalog = executor.create_catalog_job(subscription)
+        assert catalog is not None
+
+        download = executor.create_and_start_job(
+            subscription.url,
+            subscription_id=subscription.id,
+            no_cache=False,
+            mode=JobMode.DOWNLOAD,
+        )
+        repeated = executor.create_and_start_job(
+            subscription.url,
+            subscription_id=subscription.id,
+            no_cache=True,
+            mode=JobMode.DOWNLOAD,
+        )
+
+        assert download is not None and repeated is not None
+        assert download.job.id != catalog.job.id
+        assert download.job.mode is JobMode.DOWNLOAD
+        assert repeated.job.no_cache is True
+        assert download.should_start is False
+        assert repeated.job.id == download.job.id
+        assert repeated.deduplicated is True
+        assert executor.started_job_ids == [catalog.job.id]
+
+    def test_active_download_queues_and_reuses_forced_refresh(
+        self,
+        clock: Any,
+        id_generator: Any,
+        job_repository: JobRepository,
+        tmp_path: Any,
+    ) -> None:
+        """Executor preserves refresh requested after worker arguments capture."""
+        store = make_durable_store(clock, id_generator, job_repository)
+        executor = RecordingStartExecutor(job_store=store, base_path=tmp_path)
+        subscription_id = UUID(int=504)
+        url = "https://music.youtube.com/playlist?list=504"
+        active = executor.create_and_start_job(
+            url,
+            subscription_id=subscription_id,
+            no_cache=False,
+            mode=JobMode.DOWNLOAD,
+        )
+        ordinary = executor.create_and_start_job(
+            url,
+            subscription_id=subscription_id,
+            no_cache=False,
+            mode=JobMode.DOWNLOAD,
+        )
+        forced = executor.create_and_start_job(
+            url,
+            subscription_id=subscription_id,
+            no_cache=True,
+            mode=JobMode.DOWNLOAD,
+        )
+        repeated = executor.create_and_start_job(
+            url,
+            subscription_id=subscription_id,
+            no_cache=True,
+            mode=JobMode.DOWNLOAD,
+        )
+
+        assert active is not None
+        assert ordinary is not None and ordinary.job.id == active.job.id
+        assert forced is not None and forced.job.id != active.job.id
+        assert forced.job.no_cache is True
+        assert forced.should_start is False
+        assert repeated is not None and repeated.job.id == forced.job.id
+        assert executor.started_job_ids == [active.job.id]
 
 
 @pytest.mark.enable_socket

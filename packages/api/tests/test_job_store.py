@@ -157,6 +157,126 @@ class TestDurability:
         assert catalog.job.id == download.job.id
         assert catalog.job.mode is JobMode.DOWNLOAD
 
+    def test_unclaimed_catalog_is_promoted_to_download_in_memory_and_database(
+        self,
+        store: JobStore,
+        job_repository: JobRepository,
+        event_bus: RecordingJobEventBus,
+    ) -> None:
+        """A queued catalog row becomes the one stronger download job atomically."""
+        active = store.create("https://music.youtube.com/playlist?list=other")
+        assert active is not None
+        subscription_id = UUID(int=401)
+        catalog = store.create(
+            "https://music.youtube.com/playlist?list=401",
+            subscription_id=subscription_id,
+            no_cache=True,
+            mode=JobMode.CATALOG,
+        )
+        assert catalog is not None
+        event_bus.events.clear()
+
+        download = store.create(
+            "https://music.youtube.com/playlist?list=401",
+            subscription_id=subscription_id,
+            no_cache=False,
+            mode=JobMode.DOWNLOAD,
+        )
+
+        assert download is not None
+        assert download.deduplicated is True
+        assert download.job.id == catalog.job.id
+        assert download.job.mode is JobMode.DOWNLOAD
+        assert download.job.no_cache is True
+        assert store.get(catalog.job.id) is download.job
+        assert job_repository.get(catalog.job.id) == download.job
+        assert event_bus.events == [("updated", catalog.job.id)]
+
+    def test_active_catalog_queues_and_reuses_one_follow_up_download(
+        self, store: JobStore
+    ) -> None:
+        """A claimed catalog stays serial while stronger work survives behind it."""
+        subscription_id = UUID(int=402)
+        catalog = store.create(
+            "https://music.youtube.com/playlist?list=402",
+            subscription_id=subscription_id,
+            mode=JobMode.CATALOG,
+        )
+        assert catalog is not None and catalog.should_start is True
+
+        download = store.create(
+            "https://music.youtube.com/playlist?list=402",
+            subscription_id=subscription_id,
+            no_cache=False,
+            mode=JobMode.DOWNLOAD,
+        )
+        repeated_download = store.create(
+            "https://music.youtube.com/playlist?list=402",
+            subscription_id=subscription_id,
+            no_cache=True,
+            mode=JobMode.DOWNLOAD,
+        )
+        repeated_catalog = store.create(
+            "https://music.youtube.com/playlist?list=402",
+            subscription_id=subscription_id,
+            mode=JobMode.CATALOG,
+        )
+
+        assert download is not None
+        assert download.should_start is False
+        assert download.deduplicated is False
+        assert download.job.id != catalog.job.id
+        assert download.job.mode is JobMode.DOWNLOAD
+        assert repeated_download is not None
+        assert repeated_download.job.no_cache is True
+        assert repeated_download.job.id == download.job.id
+        assert repeated_download.deduplicated is True
+        assert repeated_catalog is not None
+        assert repeated_catalog.job.id == download.job.id
+        assert repeated_catalog.deduplicated is True
+
+    def test_active_download_reuses_ordinary_but_queues_one_forced_refresh(
+        self, store: JobStore
+    ) -> None:
+        """Captured cache intent distinguishes reuse from a durable follow-up."""
+        subscription_id = UUID(int=404)
+        active = store.create(
+            "https://music.youtube.com/playlist?list=404",
+            subscription_id=subscription_id,
+            no_cache=False,
+            mode=JobMode.DOWNLOAD,
+        )
+        ordinary = store.create(
+            "https://music.youtube.com/playlist?list=404",
+            subscription_id=subscription_id,
+            no_cache=False,
+            mode=JobMode.DOWNLOAD,
+        )
+        forced = store.create(
+            "https://music.youtube.com/playlist?list=404",
+            subscription_id=subscription_id,
+            no_cache=True,
+            mode=JobMode.DOWNLOAD,
+        )
+        repeated = store.create(
+            "https://music.youtube.com/playlist?list=404",
+            subscription_id=subscription_id,
+            no_cache=True,
+            mode=JobMode.DOWNLOAD,
+        )
+
+        assert active is not None
+        assert ordinary is not None and ordinary.job.id == active.job.id
+        assert forced is not None and forced.job.id != active.job.id
+        assert forced.should_start is False
+        assert forced.job.no_cache is True
+        assert repeated is not None and repeated.job.id == forced.job.id
+        assert repeated.deduplicated is True
+        assert [(job.id, job.no_cache) for job in store.get_all()] == [
+            (active.job.id, False),
+            (forced.job.id, True),
+        ]
+
     def test_failed_persistence_emits_nothing_and_keeps_memory_empty(
         self, clock: Any, id_generator: Any, event_bus: RecordingJobEventBus
     ) -> None:
@@ -458,6 +578,41 @@ class TestDurability:
         assert recovered[0].progress == 0.0
         assert recovered[2].status == JobStatus.CANCELLED
         assert restarted.pop_next_pending() == recovered[0]
+
+    def test_recovery_keeps_catalog_then_follow_up_download_serial(
+        self,
+        clock: Any,
+        id_generator: Any,
+        event_bus: RecordingJobEventBus,
+        job_repository: JobRepository,
+    ) -> None:
+        """Restart preserves both an interrupted catalog and its stronger successor."""
+        subscription_id = UUID(int=403)
+        first = JobStore(clock, id_generator, event_bus, job_repository)
+        catalog = first.create(
+            "https://music.youtube.com/playlist?list=403",
+            subscription_id=subscription_id,
+            mode=JobMode.CATALOG,
+        )
+        download = first.create(
+            "https://music.youtube.com/playlist?list=403",
+            subscription_id=subscription_id,
+            mode=JobMode.DOWNLOAD,
+        )
+        assert catalog is not None and download is not None
+        first.transition(catalog.job.id, JobStatus.FETCHING_INFO)
+
+        restarted = JobStore(clock, id_generator, event_bus, job_repository)
+        recovered = restarted.recover()
+
+        assert [(job.id, job.mode, job.status) for job in recovered] == [
+            (catalog.job.id, JobMode.CATALOG, JobStatus.PENDING),
+            (download.job.id, JobMode.DOWNLOAD, JobStatus.PENDING),
+        ]
+        assert restarted.pop_next_pending() == recovered[0]
+        restarted.transition(recovered[0].id, JobStatus.COMPLETED)
+        assert restarted.release_active(recovered[0].id) is True
+        assert restarted.pop_next_pending() == recovered[1]
 
 
 # =============================================================================

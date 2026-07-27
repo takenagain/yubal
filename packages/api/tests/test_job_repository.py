@@ -150,6 +150,280 @@ def test_create_or_reuse_prunes_until_queue_is_within_capacity(
     assert [job.id for job in job_repository.list_ordered()] == ["pending", "new"]
 
 
+def test_catalog_request_reuses_existing_download_even_after_older_catalog(
+    job_repository: JobRepository, make_job: Callable[..., Job]
+) -> None:
+    """Catalog intent always yields to a stronger nonterminal download."""
+    subscription_id = UUID(int=301)
+    job_repository.create(
+        make_job(
+            id="active-catalog",
+            subscription_id=subscription_id,
+            mode=JobMode.CATALOG,
+            status=JobStatus.FETCHING_INFO,
+        )
+    )
+    download = job_repository.create(
+        make_job(
+            id="follow-up-download",
+            subscription_id=subscription_id,
+            mode=JobMode.DOWNLOAD,
+        )
+    )
+
+    result = job_repository.create_or_reuse(
+        make_job(
+            id="new-catalog",
+            subscription_id=subscription_id,
+            mode=JobMode.CATALOG,
+        ),
+        max_jobs=200,
+        protected_job_id="active-catalog",
+    )
+
+    assert result is not None
+    reused, inserted, pruned = result
+    assert (reused.id, reused.mode, inserted, pruned) == (
+        download.id,
+        JobMode.DOWNLOAD,
+        False,
+        [],
+    )
+
+
+@pytest.mark.parametrize(
+    ("catalog_no_cache", "download_no_cache"),
+    [(False, True), (True, False)],
+)
+def test_unclaimed_pending_catalog_promotes_to_download_and_keeps_strong_cache_intent(
+    job_repository: JobRepository,
+    make_job: Callable[..., Job],
+    catalog_no_cache: bool,
+    download_no_cache: bool,
+) -> None:
+    """A queued catalog row is atomically upgraded rather than hiding a download."""
+    subscription_id = UUID(int=302)
+    catalog = job_repository.create(
+        make_job(
+            id="pending-catalog",
+            subscription_id=subscription_id,
+            mode=JobMode.CATALOG,
+            no_cache=catalog_no_cache,
+        )
+    )
+
+    result = job_repository.create_or_reuse(
+        make_job(
+            id="requested-download",
+            subscription_id=subscription_id,
+            mode=JobMode.DOWNLOAD,
+            no_cache=download_no_cache,
+        ),
+        max_jobs=200,
+        protected_job_id=None,
+    )
+
+    assert result is not None
+    promoted, inserted, pruned = result
+    assert (promoted.id, promoted.mode, promoted.no_cache, inserted, pruned) == (
+        catalog.id,
+        JobMode.DOWNLOAD,
+        catalog_no_cache or download_no_cache,
+        False,
+        [],
+    )
+    assert job_repository.get(catalog.id) == promoted
+
+
+def test_protected_download_gets_one_forced_refresh_follow_up(
+    job_repository: JobRepository, make_job: Callable[..., Job]
+) -> None:
+    """A running worker cannot consume cache intent captured after it started."""
+    subscription_id = UUID(int=304)
+    download = job_repository.create(
+        make_job(
+            id="download",
+            subscription_id=subscription_id,
+            mode=JobMode.DOWNLOAD,
+            no_cache=False,
+        )
+    )
+
+    result = job_repository.create_or_reuse(
+        make_job(
+            id="forced-download",
+            subscription_id=subscription_id,
+            mode=JobMode.DOWNLOAD,
+            no_cache=True,
+        ),
+        max_jobs=200,
+        protected_job_id=download.id,
+    )
+
+    assert result is not None
+    follow_up, inserted, pruned = result
+    assert (follow_up.mode, follow_up.no_cache, inserted, pruned) == (
+        JobMode.DOWNLOAD,
+        True,
+        True,
+        [],
+    )
+    assert follow_up.id != download.id
+    repeated = job_repository.create_or_reuse(
+        make_job(
+            id="repeated-forced-download",
+            subscription_id=subscription_id,
+            mode=JobMode.DOWNLOAD,
+            no_cache=True,
+        ),
+        max_jobs=200,
+        protected_job_id=download.id,
+    )
+    assert repeated is not None
+    assert repeated[0].id == follow_up.id
+    assert repeated[1] is False
+    assert [job.id for job in job_repository.list_ordered()] == [
+        download.id,
+        follow_up.id,
+    ]
+
+
+def test_ordinary_download_may_reuse_protected_download(
+    job_repository: JobRepository, make_job: Callable[..., Job]
+) -> None:
+    """An active download already satisfies a later ordinary download request."""
+    subscription_id = UUID(int=305)
+    download = job_repository.create(
+        make_job(
+            id="download",
+            subscription_id=subscription_id,
+            mode=JobMode.DOWNLOAD,
+            no_cache=False,
+        )
+    )
+
+    result = job_repository.create_or_reuse(
+        make_job(
+            id="ordinary-download",
+            subscription_id=subscription_id,
+            mode=JobMode.DOWNLOAD,
+            no_cache=False,
+        ),
+        max_jobs=200,
+        protected_job_id=download.id,
+    )
+
+    assert result is not None
+    assert result[0].id == download.id
+    assert result[1] is False
+
+
+def test_pending_download_promotes_to_forced_refresh_behind_active_work(
+    job_repository: JobRepository, make_job: Callable[..., Job]
+) -> None:
+    """A queued follow-up absorbs stronger cache intent without multiplying rows."""
+    subscription_id = UUID(int=306)
+    active = job_repository.create(
+        make_job(
+            id="active",
+            subscription_id=subscription_id,
+            mode=JobMode.DOWNLOAD,
+            no_cache=False,
+        )
+    )
+    pending = job_repository.create(
+        make_job(
+            id="pending",
+            subscription_id=subscription_id,
+            mode=JobMode.DOWNLOAD,
+            no_cache=False,
+        )
+    )
+
+    result = job_repository.create_or_reuse(
+        make_job(
+            id="forced",
+            subscription_id=subscription_id,
+            mode=JobMode.DOWNLOAD,
+            no_cache=True,
+        ),
+        max_jobs=200,
+        protected_job_id=active.id,
+    )
+
+    assert result is not None
+    assert (result[0].id, result[0].no_cache, result[1]) == (
+        pending.id,
+        True,
+        False,
+    )
+
+
+@pytest.mark.parametrize(
+    ("status", "protected_job_id"),
+    [
+        (JobStatus.PENDING, "catalog"),
+        (JobStatus.FETCHING_INFO, "catalog"),
+    ],
+)
+def test_claimed_or_active_catalog_gets_one_durable_follow_up_download(
+    job_repository: JobRepository,
+    make_job: Callable[..., Job],
+    status: JobStatus,
+    protected_job_id: str,
+) -> None:
+    """An in-flight catalog cannot consume or multiply stronger download intent."""
+    subscription_id = UUID(int=303)
+    catalog = job_repository.create(
+        make_job(
+            id="catalog",
+            subscription_id=subscription_id,
+            mode=JobMode.CATALOG,
+            status=status,
+        )
+    )
+    first = job_repository.create_or_reuse(
+        make_job(
+            id="download",
+            subscription_id=subscription_id,
+            mode=JobMode.DOWNLOAD,
+            no_cache=True,
+        ),
+        max_jobs=200,
+        protected_job_id=protected_job_id,
+    )
+    assert first is not None
+    follow_up, inserted, _pruned = first
+    repeated = job_repository.create_or_reuse(
+        make_job(
+            id="repeated-download",
+            subscription_id=subscription_id,
+            mode=JobMode.DOWNLOAD,
+        ),
+        max_jobs=200,
+        protected_job_id=protected_job_id,
+    )
+    later_catalog = job_repository.create_or_reuse(
+        make_job(
+            id="later-catalog",
+            subscription_id=subscription_id,
+            mode=JobMode.CATALOG,
+        ),
+        max_jobs=200,
+        protected_job_id=protected_job_id,
+    )
+
+    assert inserted is True
+    assert follow_up.mode is JobMode.DOWNLOAD
+    assert follow_up.no_cache is True
+    assert repeated is not None and repeated[0].id == follow_up.id
+    assert later_catalog is not None and later_catalog[0].id == follow_up.id
+    assert [job.id for job in job_repository.list_ordered()] == [
+        catalog.id,
+        follow_up.id,
+    ]
+
+
 def test_create_or_reuse_rolls_back_pruning_when_active_job_is_protected(
     job_repository: JobRepository, make_job: Callable[..., Job]
 ) -> None:

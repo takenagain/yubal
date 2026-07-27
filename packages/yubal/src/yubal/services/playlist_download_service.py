@@ -9,7 +9,7 @@ from yubal.client import YTMusicClient, YTMusicProtocol
 from yubal.config import PlaylistDownloadConfig
 from yubal.exceptions import CancellationError
 from yubal.models.cancel import CancelToken
-from yubal.models.enums import ContentKind, DownloadStatus
+from yubal.models.enums import ContentKind, DownloadStatus, SkipReason
 from yubal.models.progress import ExtractProgress, PlaylistProgress
 from yubal.models.results import (
     DownloadResult,
@@ -30,6 +30,7 @@ from yubal.services.playlist_resume_cache import (
     PlaylistResumeSnapshot,
 )
 from yubal.services.replaygain import ReplayGainProtocol, ReplayGainService
+from yubal.utils.filename import plan_track_output_path
 
 logger = logging.getLogger(__name__)
 
@@ -256,9 +257,13 @@ class PlaylistDownloadService:
                 self._on_extracted(extracted_tracks)
 
             if self._config.metadata_only:
+                existing_results = self._metadata_only_results(
+                    extracted_tracks,
+                    cancel_token,
+                )
                 self._last_result = self._build_final_result(
                     playlist_info,
-                    [],
+                    existing_results,
                     ArtifactPaths(),
                 )
                 if self._resume_cache is not None:
@@ -741,6 +746,61 @@ class PlaylistDownloadService:
         if self._replaygain is None:
             self._replaygain = ReplayGainService()
         return self._replaygain
+
+    def _metadata_only_results(
+        self,
+        tracks: Sequence[TrackMetadata],
+        cancel_token: CancelToken | None,
+    ) -> list[DownloadResult]:
+        """Report trustworthy existing files without constructing media services."""
+        results: list[DownloadResult] = []
+        for track in tracks:
+            self._check_cancellation(cancel_token)
+            if not track.video_id:
+                continue
+            planned = plan_track_output_path(
+                self._config.download.base_path,
+                track,
+                ascii_filenames=self._config.download.ascii_filenames,
+            )
+            output_path = Path(f"{planned}.{self._config.download.codec.value}")
+            if not self._is_trusted_regular_file(output_path):
+                continue
+            result = DownloadResult(
+                track=track,
+                status=DownloadStatus.SKIPPED,
+                output_path=output_path,
+                video_id_used=track.video_id,
+                skip_reason=SkipReason.FILE_EXISTS,
+            )
+            results.append(result)
+            if self._on_result is not None:
+                self._on_result(result)
+        return results
+
+    def _is_trusted_regular_file(self, path: Path) -> bool:
+        """Require a non-symlink regular file contained by the configured library."""
+        base = self._config.download.base_path
+        try:
+            relative = path.relative_to(base)
+        except ValueError:
+            return False
+
+        current = base
+        if current.is_symlink():
+            return False
+        for part in relative.parts:
+            current = current / part
+            if current.is_symlink():
+                return False
+
+        try:
+            resolved_base = base.resolve(strict=True)
+            resolved_path = path.resolve(strict=True)
+            resolved_path.relative_to(resolved_base)
+        except (FileNotFoundError, OSError, ValueError):
+            return False
+        return resolved_path.is_file()
 
     # ============================================================================
     # RESULT CONSTRUCTION - Build final result object

@@ -6,7 +6,7 @@ from sqlalchemy import Engine
 from sqlmodel import Session, col, func, select
 
 from yubal_api.db.job import JobFifoSequence, JobRecord
-from yubal_api.domain.enums import JobStatus
+from yubal_api.domain.enums import JobMode, JobStatus
 from yubal_api.domain.job import Job
 
 INTERRUPTED = {
@@ -58,14 +58,67 @@ class JobRepository:
         terminal_statuses = [status.value for status in TERMINAL]
         with Session(self._engine) as session, session.begin():
             if job.subscription_id is not None:
-                existing = session.exec(
+                existing_records = session.exec(
                     select(JobRecord)
                     .where(JobRecord.subscription_id == job.subscription_id)
                     .where(col(JobRecord.status).not_in(terminal_statuses))
                     .order_by(col(JobRecord.fifo_sequence))
-                ).first()
-                if existing is not None:
-                    return existing.to_domain(), False, []
+                ).all()
+                downloads = [
+                    record
+                    for record in existing_records
+                    if JobMode(record.mode) is JobMode.DOWNLOAD
+                ]
+                catalogs = [
+                    record
+                    for record in existing_records
+                    if JobMode(record.mode) is JobMode.CATALOG
+                ]
+
+                if job.mode is JobMode.CATALOG:
+                    existing = next(iter(downloads or catalogs), None)
+                    if existing is not None:
+                        return existing.to_domain(), False, []
+                else:
+                    satisfying_download = next(
+                        (
+                            record
+                            for record in downloads
+                            if not job.no_cache or record.no_cache
+                        ),
+                        None,
+                    )
+                    if satisfying_download is not None:
+                        return satisfying_download.to_domain(), False, []
+
+                    promotable_download = next(
+                        (
+                            record
+                            for record in downloads
+                            if record.status == JobStatus.PENDING.value
+                            and record.id != protected_job_id
+                        ),
+                        None,
+                    )
+                    if promotable_download is not None:
+                        promotable_download.no_cache = True
+                        return promotable_download.to_domain(), False, []
+
+                    promotable_catalog = next(
+                        (
+                            record
+                            for record in catalogs
+                            if record.status == JobStatus.PENDING.value
+                            and record.id != protected_job_id
+                        ),
+                        None,
+                    )
+                    if promotable_catalog is not None:
+                        promotable_catalog.mode = JobMode.DOWNLOAD.value
+                        promotable_catalog.no_cache = (
+                            promotable_catalog.no_cache or job.no_cache
+                        )
+                        return promotable_catalog.to_domain(), False, []
 
             total = session.exec(select(func.count()).select_from(JobRecord)).one()
             pruned_job_ids: list[str] = []

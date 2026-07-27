@@ -98,7 +98,16 @@ class JobStore:
                 return None
             job, created, pruned_job_ids = persisted
             if not created:
+                current = self._jobs.get(job.id)
+                intent_changed = current is not None and (
+                    current.mode is not job.mode or current.no_cache != job.no_cache
+                )
+                if current is not None:
+                    self._copy_persisted_state(current, job)
+                    job = current
                 self._jobs[job.id] = job
+                if intent_changed:
+                    self._event_bus.emit_updated(job)
                 return JobCreateResult(job, should_start=False, deduplicated=True)
 
             should_start = self._active_job_id is None
