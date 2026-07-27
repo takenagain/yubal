@@ -39,7 +39,7 @@ from yubal_api.api.routes import (
     scheduler,
     subscriptions,
 )
-from yubal_api.db import SubscriptionRepository, create_db_engine
+from yubal_api.db import JobRepository, SubscriptionRepository, create_db_engine
 from yubal_api.schemas.jobs import (
     ClearedEvent,
     CreatedEvent,
@@ -125,11 +125,14 @@ def run_migrations() -> None:
     command.upgrade(alembic_cfg, "head")
 
 
-def create_services(repository: SubscriptionRepository) -> Services:
+def create_services(
+    repository: SubscriptionRepository, job_repository: JobRepository
+) -> Services:
     """Create all application services with proper dependency wiring.
 
     Args:
         repository: Repository for subscription database operations.
+        job_repository: Durable queue repository sharing the SQLite engine.
 
     Returns:
         Services container with all application services.
@@ -151,6 +154,7 @@ def create_services(repository: SubscriptionRepository) -> Services:
         clock=lambda: datetime.now(settings.timezone),
         id_generator=lambda: str(uuid.uuid4()),
         event_bus=job_event_bus,
+        repository=job_repository,
     )
 
     # Create subscription service
@@ -257,7 +261,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
     # Create services with database repository
     repository = SubscriptionRepository(engine)
-    services = create_services(repository)
+    job_repository = JobRepository(engine)
+    services = create_services(repository, job_repository)
     app.state.services = services
     logger.info("Services initialized")
 

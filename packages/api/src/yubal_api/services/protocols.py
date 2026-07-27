@@ -11,6 +11,34 @@ from yubal_api.domain.enums import JobSource, JobStatus
 from yubal_api.domain.job import ContentInfo, Job
 
 
+class JobStoreRepository(Protocol):
+    """Persistence boundary used by the durable in-process job queue."""
+
+    def create(self, job: Job) -> Job: ...
+
+    def create_or_reuse(
+        self,
+        job: Job,
+        *,
+        max_jobs: int,
+        protected_job_id: str | None,
+    ) -> tuple[Job, bool, list[str]] | None: ...
+
+    def get(self, job_id: str) -> Job | None: ...
+
+    def list_ordered(self) -> list[Job]: ...
+
+    def save(self, job: Job) -> Job: ...
+
+    def delete(self, job_id: str) -> bool: ...
+
+    def delete_finished(self) -> list[str]: ...
+
+    def recover_interrupted(self) -> list[Job]: ...
+
+    def find_nonterminal_subscription(self, subscription_id: UUID) -> Job | None: ...
+
+
 class JobExecutionStore(Protocol):
     """Narrow interface for job execution operations.
 

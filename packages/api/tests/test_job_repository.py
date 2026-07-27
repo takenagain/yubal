@@ -74,6 +74,44 @@ def test_fifo_sequence_remains_monotonic_after_pruning_highest_terminal_job(
     assert created.fifo_sequence == 4
 
 
+def test_create_or_reuse_prunes_until_queue_is_within_capacity(
+    job_repository: JobRepository, make_job: Callable[..., Job]
+) -> None:
+    """Recovery from an overfull database removes every required terminal row."""
+    job_repository.create(make_job(id="first", status=JobStatus.COMPLETED))
+    job_repository.create(make_job(id="second", status=JobStatus.CANCELLED))
+    job_repository.create(make_job(id="pending"))
+
+    result = job_repository.create_or_reuse(
+        make_job(id="new"), max_jobs=2, protected_job_id=None
+    )
+
+    assert result is not None
+    created, inserted, pruned_ids = result
+    assert created.id == "new"
+    assert inserted is True
+    assert pruned_ids == ["first", "second"]
+    assert [job.id for job in job_repository.list_ordered()] == ["pending", "new"]
+
+
+def test_create_or_reuse_rolls_back_pruning_when_active_job_is_protected(
+    job_repository: JobRepository, make_job: Callable[..., Job]
+) -> None:
+    """An unavailable capacity slot cannot commit a partial terminal prune."""
+    job_repository.create(make_job(id="removable", status=JobStatus.COMPLETED))
+    job_repository.create(make_job(id="active", status=JobStatus.COMPLETED))
+
+    result = job_repository.create_or_reuse(
+        make_job(id="new"), max_jobs=1, protected_job_id="active"
+    )
+
+    assert result is None
+    assert [job.id for job in job_repository.list_ordered()] == [
+        "removable",
+        "active",
+    ]
+
+
 def test_direct_sql_insert_defaults_replace_existing_to_false(engine: Engine) -> None:
     """The database, rather than the ORM, defaults replace_existing to false."""
     with engine.begin() as connection:

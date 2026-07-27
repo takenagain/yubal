@@ -42,6 +42,62 @@ class JobRepository:
         object.__setattr__(created, "fifo_sequence", sequence)
         return created
 
+    def create_or_reuse(
+        self,
+        job: Job,
+        *,
+        max_jobs: int,
+        protected_job_id: str | None,
+    ) -> tuple[Job, bool, list[str]] | None:
+        """Atomically deduplicate, prune capacity, and append a queue job.
+
+        ``protected_job_id`` is the worker still completing cleanup.  A terminal
+        status alone is not enough to make that job safe to prune because its
+        executor may still own files and the serial worker slot.
+        """
+        terminal_statuses = [status.value for status in TERMINAL]
+        with Session(self._engine) as session, session.begin():
+            if job.subscription_id is not None:
+                existing = session.exec(
+                    select(JobRecord)
+                    .where(JobRecord.subscription_id == job.subscription_id)
+                    .where(col(JobRecord.status).not_in(terminal_statuses))
+                    .order_by(col(JobRecord.fifo_sequence))
+                ).first()
+                if existing is not None:
+                    return existing.to_domain(), False, []
+
+            total = session.exec(select(func.count()).select_from(JobRecord)).one()
+            pruned_job_ids: list[str] = []
+            if total >= max_jobs:
+                required_prunes = total - max_jobs + 1
+                oldest_terminal = select(JobRecord).where(
+                    col(JobRecord.status).in_(terminal_statuses)
+                )
+                if protected_job_id is not None:
+                    oldest_terminal = oldest_terminal.where(
+                        JobRecord.id != protected_job_id
+                    )
+                oldest_terminal = oldest_terminal.order_by(col(JobRecord.fifo_sequence))
+                records = session.exec(oldest_terminal.limit(required_prunes)).all()
+                if len(records) != required_prunes:
+                    return None
+                pruned_job_ids = [record.id for record in records]
+                for record in records:
+                    session.delete(record)
+
+            allocation = JobFifoSequence()
+            session.add(allocation)
+            session.flush()
+            if allocation.id is None:
+                raise RuntimeError("FIFO sequence allocation failed")
+            sequence = allocation.id
+            session.add(JobRecord.from_domain(job, fifo_sequence=sequence))
+
+        created = job.model_copy()
+        object.__setattr__(created, "fifo_sequence", sequence)
+        return created, True, pruned_job_ids
+
     def get(self, job_id: str) -> Job | None:
         """Get a job by its identifier."""
         with Session(self._engine) as session:
@@ -73,6 +129,20 @@ class JobRepository:
                 return False
             session.delete(record)
         return True
+
+    def delete_finished(self) -> list[str]:
+        """Delete all terminal jobs atomically and return their public IDs."""
+        terminal_statuses = [status.value for status in TERMINAL]
+        with Session(self._engine) as session, session.begin():
+            records = session.exec(
+                select(JobRecord)
+                .where(col(JobRecord.status).in_(terminal_statuses))
+                .order_by(col(JobRecord.fifo_sequence))
+            ).all()
+            ids = [record.id for record in records]
+            for record in records:
+                session.delete(record)
+        return ids
 
     def recover_interrupted(self) -> list[Job]:
         """Return interrupted jobs to pending state after a process restart."""

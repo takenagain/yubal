@@ -1,11 +1,12 @@
-"""In-memory job store with thread-safe operations."""
+"""Durable, thread-safe FIFO queue for background download jobs."""
 
 import logging
 import threading
 from collections import OrderedDict
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime
+from typing import TypeVar
 from uuid import UUID
 
 from yubal import AudioCodec, PhaseStats
@@ -14,53 +15,49 @@ from yubal_api.domain.enums import JobSource, JobStatus
 from yubal_api.domain.job import ContentInfo, Job
 from yubal_api.domain.types import Clock, IdGenerator
 from yubal_api.services.job_event_bus import JobEventBus
+from yubal_api.services.protocols import JobStoreRepository
 
 logger = logging.getLogger(__name__)
 
+Result = TypeVar("Result")
+
+
+class PersistenceError(RuntimeError):
+    """A durable queue mutation could not be committed to its repository."""
+
 
 class JobStore:
-    """In-memory job store with capacity limit and FIFO queue semantics.
+    """Database-authoritative job queue with serial FIFO semantics.
 
-    Thread-Safety:
-        All public methods are thread-safe using a single lock. Operations are
-        synchronous since they only involve in-memory data structures.
-
-    Responsibilities:
-        - Job persistence (CRUD operations)
-        - Queue management (FIFO ordering, capacity limits)
-
-    Non-Responsibilities:
-        - State machine validation (caller's responsibility)
-        - Cancellation signaling (handled by CancelToken in JobExecutor)
-        - Timeout enforcement (handled by asyncio.timeout in JobExecutor)
-
-    Capacity:
-        When at MAX_JOBS, completed jobs are pruned to make room for new ones.
-        If all jobs are active/queued, job creation returns None.
+    The repository is the durability boundary.  Every job mutation commits before
+    the synchronized in-memory view changes or an SSE event is emitted.  The
+    in-memory ordered dictionary only exists to preserve object identity for
+    callers and to avoid a database round-trip for reads.
     """
 
     MAX_JOBS = 200
 
     def __init__(
-        self, clock: Clock, id_generator: IdGenerator, event_bus: JobEventBus
+        self,
+        clock: Clock,
+        id_generator: IdGenerator,
+        event_bus: JobEventBus,
+        repository: JobStoreRepository,
     ) -> None:
-        """Initialize the job store.
-
-        Args:
-            clock: Function returning current datetime (enables testing).
-            id_generator: Function generating unique job IDs.
-            event_bus: Event bus for emitting job state change events.
-        """
+        """Initialize the store from the durable FIFO queue."""
         self._clock = clock
         self._id_generator = id_generator
         self._event_bus = event_bus
-        self._jobs: OrderedDict[str, Job] = OrderedDict()
+        self._repository = repository
+        self._jobs: OrderedDict[str, Job] = OrderedDict(
+            (job.id, job) for job in self._repository.list_ordered()
+        )
         self._lock = threading.Lock()
         self._active_job_id: str | None = None
 
-    # -------------------------------------------------------------------------
-    # Public API: Job lifecycle
-    # -------------------------------------------------------------------------
+    # ------------------------------------------------------------------
+    # Public API: job lifecycle
+    # ------------------------------------------------------------------
 
     def create(
         self,
@@ -71,28 +68,14 @@ class JobStore:
         subscription_id: UUID | None = None,
         no_cache: bool = False,
     ) -> tuple[Job, bool] | None:
-        """Create a new job.
+        """Durably append a job, or return an existing subscription job.
 
-        When at capacity, completed jobs are pruned to make room. If all jobs
-        are active or queued, returns None.
-
-        Args:
-            url: The URL to download content from.
-            audio_format: Audio codec for transcoding.
-            max_items: Maximum number of items to download (None for all).
-            source: Source of the job (manual API call or scheduler).
-            subscription_id: Optional subscription that triggered this job.
-            no_cache: Ignore existing metadata caches for this job.
-
-        Returns:
-            Tuple of (job, should_start_immediately), or None if queue is full.
+        The returned boolean only claims the in-process active slot.  Callers
+        start work after this method returns, so a failed commit can never launch
+        a memory-only job.
         """
         with self._locked():
-            if not self._prune_to_capacity():
-                return None  # Queue full, all jobs active/queued
-
-            should_start = self._active_job_id is None
-            job = Job(
+            candidate = Job(
                 id=self._id_generator(),
                 url=url,
                 audio_format=audio_format,
@@ -101,8 +84,25 @@ class JobStore:
                 subscription_id=subscription_id,
                 source=source,
             )
-            self._jobs[job.id] = job
+            persisted = self._persist(
+                "create job",
+                lambda: self._repository.create_or_reuse(
+                    candidate,
+                    max_jobs=self.MAX_JOBS,
+                    protected_job_id=self._active_job_id,
+                ),
+            )
+            if persisted is None:
+                return None
+            job, created, pruned_job_ids = persisted
+            if not created:
+                self._jobs[job.id] = job
+                return job, False
 
+            should_start = self._active_job_id is None
+            for pruned_job_id in pruned_job_ids:
+                self._remove(pruned_job_id)
+            self._jobs[job.id] = job
             if should_start:
                 self._active_job_id = job.id
 
@@ -110,42 +110,43 @@ class JobStore:
             return job, should_start
 
     def get(self, job_id: str) -> Job | None:
-        """Get a job by ID.
-
-        Args:
-            job_id: The job identifier.
-
-        Returns:
-            The job if found, None otherwise.
-        """
+        """Get a job from the synchronized in-memory view."""
         with self._locked():
             return self._jobs.get(job_id)
 
     def get_all(self) -> list[Job]:
-        """Get all jobs in FIFO order (oldest first).
-
-        Returns:
-            List of all jobs ordered by creation time.
-        """
+        """Get all jobs in durable FIFO order."""
         with self._locked():
             return list(self._jobs.values())
 
-    def delete(self, job_id: str) -> bool:
-        """Delete a finished job.
-
-        Cannot delete jobs that are still running.
-
-        Args:
-            job_id: The job identifier.
-
-        Returns:
-            True if deleted, False if job doesn't exist or is still running.
-        """
+    def recover(self) -> list[Job]:
+        """Normalize interrupted persisted work and restore the FIFO view."""
         with self._locked():
-            if not (job := self._jobs.get(job_id)):
+            recovered = self._persist(
+                "recover interrupted jobs", self._repository.recover_interrupted
+            )
+            self._jobs = OrderedDict((job.id, job) for job in recovered)
+            self._active_job_id = None
+            return list(self._jobs.values())
+
+    def find_nonterminal_subscription(self, subscription_id: UUID) -> Job | None:
+        """Return the durable pending or active job for a subscription."""
+        with self._locked():
+            job = self._persist(
+                "find existing subscription job",
+                lambda: self._repository.find_nonterminal_subscription(subscription_id),
+            )
+            if job is not None:
+                self._jobs[job.id] = job
+            return job
+
+    def delete(self, job_id: str) -> bool:
+        """Delete a terminal job after the durable deletion succeeds."""
+        with self._locked():
+            if not (job := self._jobs.get(job_id)) or not job.status.is_finished:
                 return False
 
-            if not job.status.is_finished:
+            if not self._persist("delete job", lambda: self._repository.delete(job_id)):
                 return False
 
             self._remove(job_id)
@@ -154,23 +155,21 @@ class JobStore:
             return True
 
     def clear_finished(self) -> int:
-        """Remove all completed, failed, and cancelled jobs.
-
-        Returns:
-            Number of jobs removed.
-        """
+        """Durably remove all terminal jobs, then emit one cleared event."""
         with self._locked():
-            finished_ids = [job.id for job in self._iter_finished()]
+            finished_ids = self._persist(
+                "clear finished jobs", self._repository.delete_finished
+            )
             for job_id in finished_ids:
                 self._remove(job_id)
             count = len(finished_ids)
-            if count > 0:
+            if count:
                 self._event_bus.emit_cleared(count)
             return count
 
-    # -------------------------------------------------------------------------
-    # Public API: Job state transitions
-    # -------------------------------------------------------------------------
+    # ------------------------------------------------------------------
+    # Public API: state transitions
+    # ------------------------------------------------------------------
 
     def transition(
         self,
@@ -182,96 +181,59 @@ class JobStore:
         download_stats: PhaseStats | None = None,
         started_at: datetime | None = None,
     ) -> Job | None:
-        """Update job status and related fields atomically.
-
-        Args:
-            job_id: The job identifier.
-            status: New job status.
-            progress: Optional progress value (0.0 to 1.0).
-            content_info: Optional content metadata.
-            download_stats: Optional download statistics.
-            started_at: Optional job start timestamp.
-
-        Returns:
-            The updated job, or None if not found.
-        """
+        """Commit a state transition before updating memory or publishing SSE."""
         with self._locked():
-            if not (job := self._jobs.get(job_id)):
+            if not (current := self._jobs.get(job_id)):
                 return None
+            if current.status.is_finished:
+                return current
 
-            if job.status.is_finished:
-                return job
-
+            updated = current.model_copy(deep=True)
             self._apply_updates(
-                job,
+                updated,
                 status=status,
                 progress=progress,
                 content_info=content_info,
                 download_stats=download_stats,
                 started_at=started_at,
             )
+            job = self._persist(
+                "transition job", lambda: self._repository.save(updated)
+            )
+            self._jobs[job.id] = job
             self._event_bus.emit_updated(job)
             return job
 
     def cancel(self, job_id: str) -> bool:
-        """Mark a job as cancelled.
-
-        Does NOT clear the active job marker immediately. The job continues
-        running until the executor's cleanup completes and calls
-        `release_active`. This prevents new jobs from starting before the
-        cancelled job has fully stopped.
-
-        Cancellation signaling is handled by CancelToken in JobExecutor.
-
-        Args:
-            job_id: The job identifier.
-
-        Returns:
-            True if cancelled, False if job doesn't exist or is already finished.
-        """
+        """Durably mark a job cancelled without releasing the worker slot."""
         with self._locked():
-            if not (job := self._jobs.get(job_id)):
+            if not (current := self._jobs.get(job_id)) or current.status.is_finished:
                 return False
 
-            if job.status.is_finished:
-                return False
-
-            job.status = JobStatus.CANCELLED
-            job.completed_at = self._clock()
+            updated = current.model_copy(deep=True)
+            self._apply_updates(updated, status=JobStatus.CANCELLED)
+            job = self._persist("cancel job", lambda: self._repository.save(updated))
+            self._jobs[job.id] = job
             self._event_bus.emit_updated(job)
             return True
 
-    # -------------------------------------------------------------------------
-    # Public API: Queue management
-    # -------------------------------------------------------------------------
+    # ------------------------------------------------------------------
+    # Public API: serial queue management
+    # ------------------------------------------------------------------
 
     def pop_next_pending(self) -> Job | None:
-        """Activate and return the next pending job.
-
-        Uses FIFO ordering (insertion order via OrderedDict).
-
-        Returns:
-            The next pending job, or None if queue is empty.
-        """
+        """Claim the oldest pending job only while no worker is active."""
         with self._locked():
+            if self._active_job_id is not None:
+                return None
             for job in self._jobs.values():
-                if job.status == JobStatus.PENDING and job.id != self._active_job_id:
+                if job.status == JobStatus.PENDING:
                     self._active_job_id = job.id
                     return job
             return None
 
     def release_active(self, job_id: str) -> bool:
-        """Release the active job slot after execution ends.
-
-        Called by the executor after cleanup is complete, allowing the
-        next pending job to start.
-
-        Args:
-            job_id: ID of the job that finished executing.
-
-        Returns:
-            True if released, False if the job was not the active job.
-        """
+        """Release the in-process worker slot after executor cleanup."""
         with self._locked():
             if self._active_job_id == job_id:
                 self._active_job_id = None
@@ -285,68 +247,30 @@ class JobStore:
             )
             return False
 
-    # -------------------------------------------------------------------------
-    # Private: Lock management
-    # -------------------------------------------------------------------------
+    # ------------------------------------------------------------------
+    # Private helpers (lock required)
+    # ------------------------------------------------------------------
 
     @contextmanager
     def _locked(self) -> Iterator[None]:
-        """Context manager for thread-safe operations."""
         with self._lock:
             yield
 
-    # -------------------------------------------------------------------------
-    # Private: Job collection operations (require lock held)
-    # -------------------------------------------------------------------------
+    def _persist(self, operation: str, action: Callable[[], Result]) -> Result:
+        """Map repository failures without allowing memory/event drift."""
+        try:
+            return action()
+        except PersistenceError:
+            raise
+        except Exception as exc:
+            raise PersistenceError(f"Could not {operation}") from exc
 
     def _remove(self, job_id: str) -> bool:
-        """Remove a job from the store.
-
-        Note:
-            Must be called with lock held.
-
-        Args:
-            job_id: The job identifier.
-
-        Returns:
-            True if removed, False if job didn't exist.
-        """
         try:
             del self._jobs[job_id]
             return True
         except KeyError:
             return False
-
-    def _iter_finished(self) -> Iterator[Job]:
-        """Iterate over finished jobs.
-
-        Note:
-            Must be called with lock held.
-
-        Yields:
-            Jobs with a finished status (completed, failed, cancelled).
-        """
-        return (job for job in self._jobs.values() if job.status.is_finished)
-
-    def _prune_to_capacity(self) -> bool:
-        """Remove finished jobs until under capacity.
-
-        Note:
-            Must be called with lock held.
-
-        Returns:
-            True if capacity is available, False if all jobs are active/queued.
-        """
-        while len(self._jobs) >= self.MAX_JOBS:
-            if oldest := next(self._iter_finished(), None):
-                self._remove(oldest.id)
-            else:
-                return False
-        return True
-
-    # -------------------------------------------------------------------------
-    # Private: Job state management (require lock held)
-    # -------------------------------------------------------------------------
 
     def _apply_updates(
         self,
@@ -359,23 +283,6 @@ class JobStore:
         started_at: datetime | None = None,
         completed_at: datetime | None = None,
     ) -> None:
-        """Apply field updates to a job.
-
-        Automatically sets completed_at and clears active job when status
-        becomes finished.
-
-        Note:
-            Must be called with lock held.
-
-        Args:
-            job: The job to update.
-            status: New status value.
-            progress: New progress value.
-            content_info: New content info.
-            download_stats: New download statistics.
-            started_at: New start timestamp.
-            completed_at: New completion timestamp.
-        """
         if status is not None:
             job.status = status
         if progress is not None:
@@ -388,9 +295,5 @@ class JobStore:
             job.started_at = started_at
         if completed_at is not None:
             job.completed_at = completed_at
-
-        # Auto-set completion timestamp when status becomes finished
-        # Note: Do NOT clear _active_job_id here - the executor is responsible
-        # for calling release_active() after cleanup completes
         if job.status.is_finished:
             job.completed_at = job.completed_at or self._clock()

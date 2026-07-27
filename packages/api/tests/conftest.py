@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 from sqlalchemy.engine import Engine
+from sqlalchemy.pool import StaticPool
 from sqlmodel import SQLModel, create_engine
 from yubal import PhaseStats
 from yubal_api.db.job_repository import JobRepository
@@ -28,8 +29,12 @@ from yubal_api.domain.job import ContentInfo, Job
 
 @pytest.fixture
 def engine() -> Generator[Engine, None, None]:
-    """Create in-memory SQLite engine for tests."""
-    engine = create_engine("sqlite:///:memory:")
+    """Create one thread-safe in-memory SQLite database for service tests."""
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
     SQLModel.metadata.create_all(engine)
     yield engine
 

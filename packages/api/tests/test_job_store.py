@@ -2,23 +2,61 @@
 
 import threading
 from typing import Any
+from uuid import UUID
 
 import pytest
 from yubal import AudioCodec, PhaseStats
+from yubal_api.db.job_repository import JobRepository
 from yubal_api.domain.enums import JobSource, JobStatus
 from yubal_api.domain.job import ContentInfo
 from yubal_api.services.job_event_bus import JobEventBus
-from yubal_api.services.job_store import JobStore
+from yubal_api.services.job_store import JobStore, PersistenceError
 
 # =============================================================================
 # Fixtures
 # =============================================================================
 
 
+class RecordingJobEventBus(JobEventBus):
+    """Record emitted events without requiring an SSE subscriber."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.events: list[tuple[str, str | int]] = []
+
+    def emit_created(self, job: Any) -> None:
+        self.events.append(("created", job.id))
+
+    def emit_updated(self, job: Any) -> None:
+        self.events.append(("updated", job.id))
+
+    def emit_deleted(self, job_id: str) -> None:
+        self.events.append(("deleted", job_id))
+
+    def emit_cleared(self, count: int) -> None:
+        self.events.append(("cleared", count))
+
+
 @pytest.fixture
-def store(clock: Any, id_generator: Any) -> JobStore:
+def event_bus() -> RecordingJobEventBus:
+    """Provide an event bus that retains event ordering for assertions."""
+    return RecordingJobEventBus()
+
+
+@pytest.fixture
+def store(
+    clock: Any,
+    id_generator: Any,
+    event_bus: RecordingJobEventBus,
+    job_repository: JobRepository,
+) -> JobStore:
     """Provide a configured JobStore instance."""
-    return JobStore(clock=clock, id_generator=id_generator, event_bus=JobEventBus())
+    return JobStore(
+        clock=clock,
+        id_generator=id_generator,
+        event_bus=event_bus,
+        repository=job_repository,
+    )
 
 
 @pytest.fixture
@@ -38,6 +76,261 @@ def sample_content_info() -> ContentInfo:
 def sample_download_stats() -> PhaseStats:
     """Provide sample download stats for tests."""
     return PhaseStats(success=8, failed=1, skipped_by_reason={})
+
+
+class FailingCreateRepository:
+    """Repository fake that fails before any job can be committed."""
+
+    def list_ordered(self) -> list[Any]:
+        return []
+
+    def create_or_reuse(
+        self,
+        job: Any,
+        *,
+        max_jobs: int,
+        protected_job_id: str | None,
+    ) -> Any:
+        del job, max_jobs, protected_job_id
+        raise OSError("simulated SQLite write failure")
+
+
+# =============================================================================
+# Test Class: Durable persistence boundary
+# =============================================================================
+
+
+class TestDurability:
+    """The committed repository state must precede observable queue changes."""
+
+    def test_create_commits_before_event(
+        self,
+        clock: Any,
+        id_generator: Any,
+        event_bus: RecordingJobEventBus,
+        job_repository: JobRepository,
+    ) -> None:
+        """Created events are emitted only after the row is committed."""
+
+        class CommitCheckingEventBus(RecordingJobEventBus):
+            def emit_created(self, job: Any) -> None:
+                assert job_repository.get(job.id) is not None
+                super().emit_created(job)
+
+        checking_bus = CommitCheckingEventBus()
+        job_store = JobStore(
+            clock=clock,
+            id_generator=id_generator,
+            event_bus=checking_bus,
+            repository=job_repository,
+        )
+
+        job, should_start = job_store.create(
+            "https://music.youtube.com/playlist?list=PLtest"
+        )
+
+        assert should_start is True
+        assert job_repository.get(job.id) is not None
+        assert checking_bus.events == [("created", job.id)]
+        assert event_bus.events == []
+
+    def test_failed_persistence_emits_nothing_and_keeps_memory_empty(
+        self, clock: Any, id_generator: Any, event_bus: RecordingJobEventBus
+    ) -> None:
+        """A failed insert cannot become a memory-only job or SSE event."""
+        job_store = JobStore(
+            clock=clock,
+            id_generator=id_generator,
+            event_bus=event_bus,
+            repository=FailingCreateRepository(),
+        )
+
+        with pytest.raises(PersistenceError):
+            job_store.create("https://music.youtube.com/playlist?list=PLtest")
+
+        assert job_store.get_all() == []
+        assert event_bus.events == []
+
+    def test_failed_transition_emits_nothing_and_keeps_memory_unchanged(
+        self,
+        store: JobStore,
+        job_repository: JobRepository,
+        event_bus: RecordingJobEventBus,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A failed update cannot leak a changed in-memory job."""
+        created = store.create("https://music.youtube.com/playlist?list=PLtest")
+        assert created is not None
+        job, _ = created
+        event_bus.events.clear()
+
+        def fail_save(_job: Any) -> None:
+            raise OSError("simulated SQLite write failure")
+
+        monkeypatch.setattr(job_repository, "save", fail_save)
+
+        with pytest.raises(PersistenceError):
+            store.transition(job.id, JobStatus.DOWNLOADING, progress=0.5)
+
+        unchanged = store.get(job.id)
+        assert unchanged is not None
+        assert unchanged.status == JobStatus.PENDING
+        assert unchanged.progress == 0.0
+        assert event_bus.events == []
+
+    def test_failed_cancel_or_delete_emits_nothing_and_keeps_memory_unchanged(
+        self,
+        store: JobStore,
+        job_repository: JobRepository,
+        event_bus: RecordingJobEventBus,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Cancellation and deletion cannot leave database and memory divergent."""
+        created = store.create("https://music.youtube.com/playlist?list=PLtest")
+        assert created is not None
+        job, _ = created
+        event_bus.events.clear()
+
+        def fail_save(_job: Any) -> None:
+            raise OSError("simulated SQLite write failure")
+
+        monkeypatch.setattr(job_repository, "save", fail_save)
+        with pytest.raises(PersistenceError):
+            store.cancel(job.id)
+        assert store.get(job.id) == job
+        assert event_bus.events == []
+
+        monkeypatch.undo()
+        store.transition(job.id, JobStatus.COMPLETED)
+        event_bus.events.clear()
+
+        def fail_delete(_job_id: str) -> None:
+            raise OSError("simulated SQLite write failure")
+
+        monkeypatch.setattr(job_repository, "delete", fail_delete)
+        with pytest.raises(PersistenceError):
+            store.delete(job.id)
+        assert store.get(job.id) is not None
+        assert event_bus.events == []
+
+    def test_failed_clear_emits_nothing_and_keeps_all_terminal_jobs(
+        self,
+        store: JobStore,
+        job_repository: JobRepository,
+        event_bus: RecordingJobEventBus,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The single clear transaction cannot partially clear the queue."""
+        one = store.create("https://music.youtube.com/playlist?list=PL1")
+        two = store.create("https://music.youtube.com/playlist?list=PL2")
+        assert one is not None and two is not None
+        store.transition(one[0].id, JobStatus.COMPLETED)
+        store.transition(two[0].id, JobStatus.FAILED)
+        event_bus.events.clear()
+
+        def fail_clear() -> list[str]:
+            raise OSError("simulated SQLite write failure")
+
+        monkeypatch.setattr(job_repository, "delete_finished", fail_clear)
+        with pytest.raises(PersistenceError):
+            store.clear_finished()
+
+        assert [job.id for job in store.get_all()] == [one[0].id, two[0].id]
+        assert event_bus.events == []
+
+    def test_duplicate_nonterminal_subscription_returns_existing(
+        self, store: JobStore, job_repository: JobRepository
+    ) -> None:
+        """Repeated subscription syncs reuse their existing durable job."""
+        subscription_id = UUID("00000000-0000-0000-0000-000000000001")
+        first = store.create(
+            "https://music.youtube.com/playlist?list=PLtest",
+            subscription_id=subscription_id,
+        )
+        second = store.create(
+            "https://music.youtube.com/playlist?list=PLtest",
+            subscription_id=subscription_id,
+        )
+
+        assert first is not None
+        assert second is not None
+        assert second[0].id == first[0].id
+        assert second[1] is False
+        assert [job.id for job in job_repository.list_ordered()] == [first[0].id]
+
+    def test_all_mutations_persist_before_their_events(
+        self,
+        store: JobStore,
+        job_repository: JobRepository,
+        event_bus: RecordingJobEventBus,
+    ) -> None:
+        """Transition, cancellation, deletion, and clear all commit first."""
+        created = store.create("https://music.youtube.com/playlist?list=PL1")
+        assert created is not None
+        job, _ = created
+
+        event_bus.events.clear()
+        updated = store.transition(job.id, JobStatus.COMPLETED)
+        assert updated is not None
+        assert job_repository.get(job.id) == updated
+        assert event_bus.events == [("updated", job.id)]
+
+        event_bus.events.clear()
+        assert store.delete(job.id) is True
+        assert job_repository.get(job.id) is None
+        assert event_bus.events == [("deleted", job.id)]
+        assert store.release_active(job.id) is True
+
+        one = store.create("https://music.youtube.com/playlist?list=PL2")
+        two = store.create("https://music.youtube.com/playlist?list=PL3")
+        assert one is not None and two is not None
+        assert store.cancel(one[0].id) is True
+        store.transition(two[0].id, JobStatus.FAILED)
+        event_bus.events.clear()
+
+        assert store.clear_finished() == 2
+        assert job_repository.get(one[0].id) is None
+        assert job_repository.get(two[0].id) is None
+        assert event_bus.events == [("cleared", 2)]
+
+    def test_recover_normalizes_interrupted_jobs_in_fifo_order(
+        self,
+        clock: Any,
+        id_generator: Any,
+        event_bus: RecordingJobEventBus,
+        job_repository: JobRepository,
+    ) -> None:
+        """Recovery restores interrupted jobs without reviving terminal ones."""
+        first = JobStore(
+            clock=clock,
+            id_generator=id_generator,
+            event_bus=event_bus,
+            repository=job_repository,
+        )
+        active = first.create("https://music.youtube.com/playlist?list=PL1")
+        pending = first.create("https://music.youtube.com/playlist?list=PL2")
+        cancelled = first.create("https://music.youtube.com/playlist?list=PL3")
+        assert active is not None and pending is not None and cancelled is not None
+        first.transition(active[0].id, JobStatus.DOWNLOADING, progress=0.7)
+        first.cancel(cancelled[0].id)
+
+        restarted = JobStore(
+            clock=clock,
+            id_generator=id_generator,
+            event_bus=event_bus,
+            repository=job_repository,
+        )
+        recovered = restarted.recover()
+
+        assert [job.id for job in recovered] == [
+            active[0].id,
+            pending[0].id,
+            cancelled[0].id,
+        ]
+        assert recovered[0].status == JobStatus.PENDING
+        assert recovered[0].progress == 0.0
+        assert recovered[2].status == JobStatus.CANCELLED
+        assert restarted.pop_next_pending() == recovered[0]
 
 
 # =============================================================================
@@ -368,7 +661,7 @@ class TestJobStateTransitions:
         "status",
         [JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.CANCELLED],
     )
-    def test_transition_to_finished_clears_active_job(
+    def test_transition_to_finished_needs_executor_release_before_next_job(
         self, store: JobStore, status: JobStatus
     ) -> None:
         """Transitioning to finished status should clear active job slot."""
@@ -386,7 +679,8 @@ class TestJobStateTransitions:
         # Finish first job
         store.transition(job.id, status)
 
-        # Now pop_next_pending should return the second job
+        # Executor cleanup releases the serial worker slot before advancing.
+        assert store.release_active(job.id) is True
         next_job = store.pop_next_pending()
         assert next_job is not None
         assert next_job.id == "job-0002"
@@ -496,8 +790,9 @@ class TestQueueManagement:
         assert r2[1] is False  # Should not start immediately
         assert r3[1] is False  # Should not start immediately
 
-        # Complete first job to free the active slot
+        # Complete and release first job after executor cleanup.
         store.transition(job1.id, JobStatus.COMPLETED)
+        assert store.release_active(job1.id) is True
 
         # pop_next_pending should return the oldest pending job (job2)
         next_job = store.pop_next_pending()
@@ -515,12 +810,15 @@ class TestQueueManagement:
         r1 = store.create("https://music.youtube.com/playlist?list=PLtest")
         assert r1 is not None
         store.transition(r1[0].id, JobStatus.COMPLETED)
+        assert store.release_active(r1[0].id) is True
 
         next_job = store.pop_next_pending()
         assert next_job is None
 
-    def test_pop_next_pending_skips_active_job(self, store: JobStore) -> None:
-        """Should not return the currently active job."""
+    def test_pop_next_pending_does_not_claim_while_worker_is_active(
+        self, store: JobStore
+    ) -> None:
+        """A pending job cannot run concurrently with the active worker."""
         # First job becomes active
         r1 = store.create("https://music.youtube.com/playlist?list=PL1")
         assert r1 is not None
@@ -531,10 +829,9 @@ class TestQueueManagement:
         r2 = store.create("https://music.youtube.com/playlist?list=PL2")
         assert r2 is not None
 
-        # pop_next_pending should return the second job, not the first
+        # A serial worker must finish and release before the queue advances.
         next_job = store.pop_next_pending()
-        assert next_job is not None
-        assert next_job.id == "job-0002"
+        assert next_job is None
 
     def test_release_active_clears_slot(self, store: JobStore) -> None:
         """release_active should clear the active job slot."""
@@ -595,7 +892,9 @@ class TestQueueManagement:
         assert next_job is not None
         assert next_job.id == "job-0002"
 
-        # Pop again should return PL3
+        # Finish and release PL2 before claiming PL3.
+        store.transition(next_job.id, JobStatus.COMPLETED)
+        assert store.release_active(next_job.id) is True
         next_job2 = store.pop_next_pending()
         assert next_job2 is not None
         assert next_job2.id == "job-0003"
@@ -609,10 +908,15 @@ class TestQueueManagement:
 class TestCapacityLimits:
     """Tests for MAX_JOBS capacity limits and pruning behavior."""
 
-    def test_capacity_limit_reached(self, clock: Any, id_generator: Any) -> None:
+    def test_capacity_limit_reached(
+        self, clock: Any, id_generator: Any, job_repository: JobRepository
+    ) -> None:
         """Should return None when at capacity with no finished jobs to prune."""
         store = JobStore(
-            clock=clock, id_generator=id_generator, event_bus=JobEventBus()
+            clock=clock,
+            id_generator=id_generator,
+            event_bus=JobEventBus(),
+            repository=job_repository,
         )
 
         # Fill to capacity with pending jobs
@@ -625,11 +929,14 @@ class TestCapacityLimits:
         assert result is None
 
     def test_pruning_removes_oldest_finished(
-        self, clock: Any, id_generator: Any
+        self, clock: Any, id_generator: Any, job_repository: JobRepository
     ) -> None:
         """When at capacity, oldest finished job should be pruned."""
         store = JobStore(
-            clock=clock, id_generator=id_generator, event_bus=JobEventBus()
+            clock=clock,
+            id_generator=id_generator,
+            event_bus=JobEventBus(),
+            repository=job_repository,
         )
 
         # Create jobs up to capacity
@@ -639,6 +946,7 @@ class TestCapacityLimits:
 
         # Complete the first job
         store.transition("job-0001", JobStatus.COMPLETED)
+        assert store.release_active("job-0001") is True
 
         # Now creating a new job should prune the completed one
         result = store.create("https://music.youtube.com/playlist?list=PLnew")
@@ -650,11 +958,14 @@ class TestCapacityLimits:
         assert store.get(result[0].id) is not None
 
     def test_pruning_multiple_finished_jobs(
-        self, clock: Any, id_generator: Any
+        self, clock: Any, id_generator: Any, job_repository: JobRepository
     ) -> None:
         """Should prune enough finished jobs to make room."""
         store = JobStore(
-            clock=clock, id_generator=id_generator, event_bus=JobEventBus()
+            clock=clock,
+            id_generator=id_generator,
+            event_bus=JobEventBus(),
+            repository=job_repository,
         )
 
         # Fill to capacity
@@ -665,6 +976,7 @@ class TestCapacityLimits:
         store.transition("job-0001", JobStatus.COMPLETED)
         store.transition("job-0002", JobStatus.FAILED)
         store.transition("job-0003", JobStatus.CANCELLED)
+        assert store.release_active("job-0001") is True
 
         # Create new job - should prune job-0001 (oldest finished)
         result = store.create("https://music.youtube.com/playlist?list=PLnew")
@@ -676,11 +988,14 @@ class TestCapacityLimits:
         assert store.get("job-0003") is not None  # Still exists
 
     def test_capacity_with_all_running_jobs(
-        self, clock: Any, id_generator: Any
+        self, clock: Any, id_generator: Any, job_repository: JobRepository
     ) -> None:
         """Should fail when all jobs are running or pending."""
         store = JobStore(
-            clock=clock, id_generator=id_generator, event_bus=JobEventBus()
+            clock=clock,
+            id_generator=id_generator,
+            event_bus=JobEventBus(),
+            repository=job_repository,
         )
 
         # Fill with running jobs
@@ -702,10 +1017,15 @@ class TestCapacityLimits:
 class TestThreadSafety:
     """Tests for concurrent access to JobStore."""
 
-    def test_concurrent_creates(self, clock: Any, id_generator: Any) -> None:
+    def test_concurrent_creates(
+        self, clock: Any, id_generator: Any, job_repository: JobRepository
+    ) -> None:
         """Multiple threads creating jobs should not cause race conditions."""
         store = JobStore(
-            clock=clock, id_generator=id_generator, event_bus=JobEventBus()
+            clock=clock,
+            id_generator=id_generator,
+            event_bus=JobEventBus(),
+            repository=job_repository,
         )
         results: list[tuple[str, bool] | None] = []
         lock = threading.Lock()
@@ -813,8 +1133,9 @@ class TestThreadSafety:
         assert r2 is not None
         assert r2[1] is False  # Should NOT start immediately
 
-        # Now complete first job to release active slot
+        # Executor cleanup releases the serial worker slot.
         store.transition(r1[0].id, JobStatus.COMPLETED)
+        assert store.release_active(r1[0].id) is True
 
         results: list[str | None] = []
         lock = threading.Lock()
@@ -933,11 +1254,14 @@ class TestEdgeCases:
         assert job1 is job2
 
     def test_create_at_capacity_prunes_oldest_finished_first(
-        self, clock: Any, id_generator: Any
+        self, clock: Any, id_generator: Any, job_repository: JobRepository
     ) -> None:
         """When pruning, oldest finished job should be removed first."""
         store = JobStore(
-            clock=clock, id_generator=id_generator, event_bus=JobEventBus()
+            clock=clock,
+            id_generator=id_generator,
+            event_bus=JobEventBus(),
+            repository=job_repository,
         )
 
         # Fill to capacity
@@ -948,6 +1272,7 @@ class TestEdgeCases:
         store.transition("job-0003", JobStatus.COMPLETED)
         store.transition("job-0002", JobStatus.COMPLETED)
         store.transition("job-0001", JobStatus.COMPLETED)
+        assert store.release_active("job-0001") is True
 
         # Create new job - should prune job-0001 (first in insertion order)
         store.create("https://music.youtube.com/playlist?list=PLnew")
