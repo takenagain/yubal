@@ -9,12 +9,17 @@ This module provides shared fixtures organized into:
 from collections.abc import Callable, Generator
 from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock
+from uuid import UUID
 from zoneinfo import ZoneInfo
 
 import pytest
 from sqlalchemy.engine import Engine
 from sqlmodel import SQLModel, create_engine
+from yubal import PhaseStats
+from yubal_api.db.job_repository import JobRepository
 from yubal_api.db.subscription_repository import SubscriptionRepository
+from yubal_api.domain.enums import JobSource, JobStatus
+from yubal_api.domain.job import ContentInfo, Job
 
 # =============================================================================
 # Database Fixtures
@@ -33,6 +38,12 @@ def engine() -> Generator[Engine, None, None]:
 def repository(engine: Engine) -> SubscriptionRepository:
     """Create repository with test engine."""
     return SubscriptionRepository(engine)
+
+
+@pytest.fixture
+def job_repository(engine: Engine) -> JobRepository:
+    """Create a job repository with the test engine."""
+    return JobRepository(engine)
 
 
 # =============================================================================
@@ -137,3 +148,36 @@ def make_subscription() -> Callable[..., dict]:
         }
 
     return _make_subscription
+
+
+@pytest.fixture
+def make_job() -> Callable[..., Job]:
+    """Build a job with stable defaults for repository tests."""
+
+    def _make_job(
+        id: str = "job-1",
+        *,
+        url: str | None = None,
+        max_items: int | None = None,
+        no_cache: bool = False,
+        subscription_id: UUID | None = None,
+        source: JobSource = JobSource.MANUAL,
+        status: JobStatus = JobStatus.PENDING,
+        progress: float = 0.0,
+        content_info: ContentInfo | None = None,
+        download_stats: PhaseStats | None = None,
+    ) -> Job:
+        return Job(
+            id=id,
+            url=url or f"https://music.youtube.com/playlist?list={id}",
+            max_items=max_items,
+            no_cache=no_cache,
+            subscription_id=subscription_id,
+            source=source,
+            status=status,
+            progress=progress,
+            content_info=content_info,
+            download_stats=download_stats,
+        )
+
+    return _make_job

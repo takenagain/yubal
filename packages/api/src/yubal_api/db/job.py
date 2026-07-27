@@ -1,0 +1,124 @@
+"""Database model for persisted download jobs."""
+
+from datetime import UTC, datetime
+from uuid import UUID
+
+from sqlalchemy import Column, Integer
+from sqlmodel import Field, SQLModel
+from yubal import AudioCodec, PhaseStats
+
+from yubal_api.domain.enums import JobSource, JobStatus
+from yubal_api.domain.job import ContentInfo, Job
+
+
+def _as_utc(value: datetime | None) -> datetime | None:
+    """Restore SQLite's timezone-naive timestamps as UTC."""
+    if value is not None and value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value
+
+
+class JobRecord(SQLModel, table=True):
+    """Persisted representation of a download job."""
+
+    __tablename__ = "jobs"
+
+    id: str = Field(primary_key=True)
+    fifo_sequence: int | None = Field(
+        default=None,
+        sa_column=Column(Integer, autoincrement=True, unique=True, nullable=False),
+    )
+    url: str
+    audio_format: str
+    max_items: int | None = None
+    no_cache: bool = False
+    replace_existing: bool = False
+    subscription_id: UUID | None = Field(default=None, foreign_key="subscriptions.id")
+    source: str
+    status: str
+    progress: float = 0.0
+    content_info_json: str | None = None
+    download_stats_json: str | None = None
+    created_at: datetime
+    started_at: datetime | None = None
+    completed_at: datetime | None = None
+
+    @classmethod
+    def from_domain(cls, job: Job, *, fifo_sequence: int) -> "JobRecord":
+        """Build a record from the current domain model."""
+        return cls(
+            id=job.id,
+            fifo_sequence=fifo_sequence,
+            url=job.url,
+            audio_format=job.audio_format.value,
+            max_items=job.max_items,
+            no_cache=job.no_cache,
+            replace_existing=getattr(job, "replace_existing", False),
+            subscription_id=job.subscription_id,
+            source=job.source.value,
+            status=job.status.value,
+            progress=job.progress,
+            content_info_json=(
+                job.content_info.model_dump_json()
+                if job.content_info is not None
+                else None
+            ),
+            download_stats_json=(
+                job.download_stats.model_dump_json()
+                if job.download_stats is not None
+                else None
+            ),
+            created_at=job.created_at,
+            started_at=job.started_at,
+            completed_at=job.completed_at,
+        )
+
+    def to_domain(self) -> Job:
+        """Restore a domain job from persisted values."""
+        return Job(
+            id=self.id,
+            url=self.url,
+            audio_format=AudioCodec(self.audio_format),
+            max_items=self.max_items,
+            no_cache=self.no_cache,
+            subscription_id=self.subscription_id,
+            source=JobSource(self.source),
+            status=JobStatus(self.status),
+            progress=self.progress,
+            content_info=(
+                ContentInfo.model_validate_json(self.content_info_json)
+                if self.content_info_json is not None
+                else None
+            ),
+            download_stats=(
+                PhaseStats.model_validate_json(self.download_stats_json)
+                if self.download_stats_json is not None
+                else None
+            ),
+            created_at=_as_utc(self.created_at),
+            started_at=_as_utc(self.started_at),
+            completed_at=_as_utc(self.completed_at),
+        )
+
+    def update_from_domain(self, job: Job) -> None:
+        """Update the record's mutable values from a domain job."""
+        self.url = job.url
+        self.audio_format = job.audio_format.value
+        self.max_items = job.max_items
+        self.no_cache = job.no_cache
+        self.replace_existing = getattr(job, "replace_existing", False)
+        self.subscription_id = job.subscription_id
+        self.source = job.source.value
+        self.status = job.status.value
+        self.progress = job.progress
+        self.content_info_json = (
+            job.content_info.model_dump_json() if job.content_info is not None else None
+        )
+        self.download_stats_json = (
+            job.download_stats.model_dump_json()
+            if job.download_stats is not None
+            else None
+        )
+        self.created_at = job.created_at
+        self.started_at = job.started_at
+        self.completed_at = job.completed_at
