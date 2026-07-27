@@ -229,13 +229,15 @@ class TestDurability:
         store.transition(two[0].id, JobStatus.FAILED)
         event_bus.events.clear()
 
-        def fail_clear() -> list[str]:
+        def fail_clear(*, protected_job_id: str | None) -> list[str]:
+            assert protected_job_id == one[0].id
             raise OSError("simulated SQLite write failure")
 
         monkeypatch.setattr(job_repository, "delete_finished", fail_clear)
-        with pytest.raises(PersistenceError):
+        with pytest.raises(PersistenceError) as error:
             store.clear_finished()
 
+        assert isinstance(error.value.__cause__, OSError)
         assert [job.id for job in store.get_all()] == [one[0].id, two[0].id]
         assert event_bus.events == []
 
