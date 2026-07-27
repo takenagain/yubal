@@ -53,6 +53,7 @@ def test_process_restart_restores_fifo_and_skips_cancelled(
             first_services.job_store.transition(completed.job.id, JobStatus.COMPLETED)
             is not None
         )
+    assert first_services.job_executor.drain_calls == 1
 
     restarted_app = create_test_app(database_path)
     with TestClient(restarted_app) as client:
@@ -75,4 +76,28 @@ def test_process_restart_restores_fifo_and_skips_cancelled(
         assert restarted_app.state.services.job_executor.started_job_ids == [
             active.job.id
         ]
-        assert restarted_app.state.services.job_store.pop_next_pending() is None
+        assert (
+            restarted_app.state.services.job_store.transition(
+                active.job.id, JobStatus.COMPLETED
+            )
+            is not None
+        )
+        assert restarted_app.state.services.job_store.release_active(active.job.id)
+
+        next_job = restarted_app.state.services.job_executor.resume_pending_jobs()
+        assert next_job is not None
+        assert next_job.id == pending.job.id
+        assert restarted_app.state.services.job_executor.started_job_ids == [
+            active.job.id,
+            pending.job.id,
+        ]
+
+        assert (
+            restarted_app.state.services.job_store.transition(
+                pending.job.id, JobStatus.COMPLETED
+            )
+            is not None
+        )
+        assert restarted_app.state.services.job_store.release_active(pending.job.id)
+        assert restarted_app.state.services.job_executor.resume_pending_jobs() is None
+    assert restarted_app.state.services.job_executor.drain_calls == 1

@@ -24,7 +24,10 @@ from yubal_api.db.job_repository import JobRepository
 from yubal_api.db.subscription_repository import SubscriptionRepository
 from yubal_api.domain.enums import JobSource, JobStatus
 from yubal_api.domain.job import ContentInfo, Job
-from yubal_api.services.job_executor import JobExecutor
+from yubal_api.services.job_executor import (
+    DEFAULT_DRAIN_TIMEOUT_SECONDS,
+    JobExecutor,
+)
 
 
 class ControlledJobExecutor(JobExecutor):
@@ -33,10 +36,18 @@ class ControlledJobExecutor(JobExecutor):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.started_job_ids: list[str] = []
+        self.drain_calls = 0
 
     def start_job(self, job: Job) -> None:
         """Keep the claimed worker slot observable and idle for the test."""
         self.started_job_ids.append(job.id)
+
+    async def drain(
+        self, timeout_seconds: float = DEFAULT_DRAIN_TIMEOUT_SECONDS
+    ) -> bool:
+        """Record that lifespan awaited the controlled executor's cleanup."""
+        self.drain_calls += 1
+        return await super().drain(timeout_seconds)
 
 
 # =============================================================================
