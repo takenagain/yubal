@@ -173,8 +173,11 @@ def test_failed_result_uses_canonical_id_and_preserves_previous_audio_facts(
         DownloadResult(
             track=track,
             status=DownloadStatus.FAILED,
-            error="network token=secret cookie:abc authorization=Bearer xyz\n"
-            + "x" * 1_000,
+            error=(
+                "network token=secret cookie:abc authorization=Bearer xyz\n"
+                "Authorization: Basic basic-credential\n"
+                "Cookie: SID=sid-secret; SAPISID=sapisid-secret\n" + "x" * 1_000
+            ),
         )
     )
 
@@ -187,6 +190,9 @@ def test_failed_result_uses_canonical_id_and_preserves_previous_audio_facts(
     assert "secret" not in recorded.last_error
     assert "abc" not in recorded.last_error
     assert "xyz" not in recorded.last_error
+    assert "basic-credential" not in recorded.last_error
+    assert "sid-secret" not in recorded.last_error
+    assert "sapisid-secret" not in recorded.last_error
     assert "\n" not in recorded.last_error
     assert len(recorded.last_error) <= 500
 
@@ -288,14 +294,20 @@ def test_library_relative_rejects_outside_and_symlink_escape(tmp_path: Path) -> 
         library_relative(library, escaped_link / "song.opus")
 
 
-def test_production_probe_normalizes_mediafile_technical_properties(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+@pytest.mark.parametrize(
+    ("bitrate_bps", "expected_kbps"), [(192_400, 192.4), (8_000, 8.0)]
+)
+def test_production_probe_normalizes_mediafile_bitrate_from_bps(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    bitrate_bps: int,
+    expected_kbps: float,
 ) -> None:
-    """The MediaFile adapter normalizes and exposes saved-audio facts."""
+    """MediaFile bitrates are always bits-per-second, including low values."""
     path = tmp_path / "song.opus"
     path.touch()
     media = SimpleNamespace(
-        format="Opus", bitrate=192_400, samplerate=48_000, channels=2
+        format="Opus", bitrate=bitrate_bps, samplerate=48_000, channels=2
     )
     monkeypatch.setitem(
         sys.modules, "mediafile", SimpleNamespace(MediaFile=lambda _path: media)
@@ -303,4 +315,4 @@ def test_production_probe_normalizes_mediafile_technical_properties(
 
     from yubal_api.services.catalog_service import probe_audio
 
-    assert probe_audio(path) == AudioProperties("opus", 192.4, 48_000, 2)
+    assert probe_audio(path) == AudioProperties("opus", expected_kbps, 48_000, 2)

@@ -623,3 +623,113 @@ class TestPlaylistResume:
         manifest = tmp_path / "_Playlists/.yubal-resume/PLresume123.json"
         document = json.loads(manifest.read_text())
         assert document["tracks"][0]["title"] == single_track_metadata.title
+
+    def test_resumed_snapshot_calls_extraction_before_each_result_without_fetching(
+        self,
+        single_track_metadata: TrackMetadata,
+        single_track_playlist_info: PlaylistInfo,
+        tmp_path: Path,
+    ) -> None:
+        """A complete resume snapshot produces fresh-data catalog events in order."""
+        playlist_info = single_track_playlist_info.model_copy(
+            update={"playlist_id": "PLresume123", "kind": ContentKind.PLAYLIST}
+        )
+        initial_extractor = MagicMock(
+            extract=MagicMock(
+                return_value=iter(
+                    [self._extract_progress(single_track_metadata, playlist_info)]
+                )
+            )
+        )
+        interrupted_downloader = MagicMock(
+            download_tracks=MagicMock(side_effect=CancellationError("shutdown"))
+        )
+        with pytest.raises(CancellationError):
+            list(
+                PlaylistDownloadService(
+                    config=self._config(tmp_path),
+                    extractor=initial_extractor,
+                    downloader=interrupted_downloader,
+                ).download_playlist(self.url)
+            )
+
+        resumed_extractor = MagicMock()
+        resumed_extractor.extract.side_effect = AssertionError(
+            "resume fetched upstream"
+        )
+        resumed_result = DownloadResult(
+            track=single_track_metadata,
+            status=DownloadStatus.SKIPPED,
+            skip_reason=SkipReason.FILE_EXISTS,
+        )
+        resumed_downloader = MagicMock(
+            download_tracks=MagicMock(
+                return_value=iter(
+                    [DownloadProgress(current=1, total=1, result=resumed_result)]
+                )
+            )
+        )
+        events: list[tuple[str, object]] = []
+        resumed_service = PlaylistDownloadService(
+            config=self._config(tmp_path),
+            extractor=resumed_extractor,
+            downloader=resumed_downloader,
+            composer=MagicMock(compose=MagicMock(return_value=ArtifactPaths())),
+            on_extracted=lambda tracks: events.append(("extracted", tuple(tracks))),
+            on_result=lambda result: events.append(("result", result)),
+        )
+
+        list(resumed_service.download_playlist(self.url))
+
+        resumed_extractor.extract.assert_not_called()
+        assert events == [
+            ("extracted", (single_track_metadata,)),
+            ("result", resumed_result),
+        ]
+
+    def test_resumed_snapshot_callback_error_propagates(
+        self,
+        single_track_metadata: TrackMetadata,
+        single_track_playlist_info: PlaylistInfo,
+        tmp_path: Path,
+    ) -> None:
+        """Persistence failures during resumed extraction remain visible."""
+        playlist_info = single_track_playlist_info.model_copy(
+            update={"playlist_id": "PLresume123", "kind": ContentKind.PLAYLIST}
+        )
+        initial_extractor = MagicMock(
+            extract=MagicMock(
+                return_value=iter(
+                    [self._extract_progress(single_track_metadata, playlist_info)]
+                )
+            )
+        )
+        with pytest.raises(CancellationError):
+            list(
+                PlaylistDownloadService(
+                    config=self._config(tmp_path),
+                    extractor=initial_extractor,
+                    downloader=MagicMock(
+                        download_tracks=MagicMock(
+                            side_effect=CancellationError("shutdown")
+                        )
+                    ),
+                ).download_playlist(self.url)
+            )
+
+        resumed_extractor = MagicMock()
+        resumed_extractor.extract.side_effect = AssertionError(
+            "resume fetched upstream"
+        )
+        resumed_service = PlaylistDownloadService(
+            config=self._config(tmp_path),
+            extractor=resumed_extractor,
+            on_extracted=lambda _tracks: (_ for _ in ()).throw(
+                RuntimeError("catalog unavailable")
+            ),
+        )
+
+        with pytest.raises(RuntimeError, match="catalog unavailable"):
+            list(resumed_service.download_playlist(self.url))
+        resumed_extractor.extract.assert_not_called()
+        assert resumed_service.get_result() is None

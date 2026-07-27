@@ -47,7 +47,7 @@ def probe_audio(path: Path) -> AudioProperties:
     bitrate = media.bitrate
     bitrate_kbps = None
     if bitrate is not None:
-        bitrate_kbps = float(bitrate / 1000 if bitrate > 10_000 else bitrate)
+        bitrate_kbps = float(bitrate / 1000)
     return AudioProperties(
         codec=str(media.format).lower() if media.format else None,
         bitrate_kbps=bitrate_kbps,
@@ -145,10 +145,15 @@ class CatalogService:
     @staticmethod
     def _sanitize_error(error: str | None) -> str:
         normalized = " ".join((error or "unknown download error").split())
+        headers_redacted = re.sub(
+            r"(?i)\b(authorization|cookie)\s*:\s*.*",
+            lambda match: f"{match.group(1)}: [redacted]",
+            normalized,
+        )
         redacted = re.sub(
             r"(?i)\b(token|cookie|auth(?:orization)?)\s*(?:=|:)\s*"
             r"(?:bearer\s+)?[^\s,;]+",
             lambda match: f"{match.group(1)}=[redacted]",
-            normalized,
+            headers_redacted,
         )
         return redacted[:_ERROR_LIMIT]
