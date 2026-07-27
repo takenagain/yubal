@@ -3,7 +3,7 @@
 from datetime import UTC, datetime
 from uuid import UUID
 
-from sqlalchemy import Column, Integer
+from sqlalchemy import Boolean, Column, Integer, false
 from sqlmodel import Field, SQLModel
 from yubal import AudioCodec, PhaseStats
 
@@ -32,7 +32,10 @@ class JobRecord(SQLModel, table=True):
     audio_format: str
     max_items: int | None = None
     no_cache: bool = False
-    replace_existing: bool = False
+    replace_existing: bool = Field(
+        default=False,
+        sa_column=Column(Boolean, nullable=False, server_default=false()),
+    )
     subscription_id: UUID | None = Field(default=None, foreign_key="subscriptions.id")
     source: str
     status: str
@@ -122,3 +125,12 @@ class JobRecord(SQLModel, table=True):
         self.created_at = job.created_at
         self.started_at = job.started_at
         self.completed_at = job.completed_at
+
+
+class JobFifoSequence(SQLModel, table=True):
+    """Append-only SQLite allocator for durable FIFO sequence values."""
+
+    __tablename__ = "job_fifo_sequences"
+    __table_args__ = {"sqlite_autoincrement": True}
+
+    id: int | None = Field(default=None, primary_key=True)

@@ -21,6 +21,11 @@ depends_on: str | Sequence[str] | None = None
 def upgrade() -> None:
     """Upgrade schema."""
     op.create_table(
+        "job_fifo_sequences",
+        sa.Column("id", sa.Integer(), primary_key=True),
+        sqlite_autoincrement=True,
+    )
+    op.create_table(
         "jobs",
         sa.Column("id", sa.String(), primary_key=True),
         sa.Column("fifo_sequence", sa.Integer(), nullable=False),
@@ -28,7 +33,12 @@ def upgrade() -> None:
         sa.Column("audio_format", sa.String(), nullable=False),
         sa.Column("max_items", sa.Integer(), nullable=True),
         sa.Column("no_cache", sa.Boolean(), nullable=False),
-        sa.Column("replace_existing", sa.Boolean(), nullable=False),
+        sa.Column(
+            "replace_existing",
+            sa.Boolean(),
+            nullable=False,
+            server_default=sa.false(),
+        ),
         sa.Column("subscription_id", sa.Uuid(), nullable=True),
         sa.Column("source", sa.String(), nullable=False),
         sa.Column("status", sa.String(), nullable=False),
@@ -46,3 +56,4 @@ def upgrade() -> None:
 def downgrade() -> None:
     """Downgrade schema."""
     op.drop_table("jobs")
+    op.drop_table("job_fifo_sequences")

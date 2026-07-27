@@ -5,7 +5,7 @@ from uuid import UUID
 from sqlalchemy import Engine
 from sqlmodel import Session, col, func, select
 
-from yubal_api.db.job import JobRecord
+from yubal_api.db.job import JobFifoSequence, JobRecord
 from yubal_api.domain.enums import JobStatus
 from yubal_api.domain.job import Job
 
@@ -31,9 +31,12 @@ class JobRepository:
     def create(self, job: Job) -> Job:
         """Persist a job at the end of the FIFO queue."""
         with Session(self._engine) as session, session.begin():
-            sequence = session.exec(
-                select(func.coalesce(func.max(JobRecord.fifo_sequence), 0) + 1)
-            ).one()
+            allocation = JobFifoSequence()
+            session.add(allocation)
+            session.flush()
+            if allocation.id is None:
+                raise RuntimeError("FIFO sequence allocation failed")
+            sequence = allocation.id
             session.add(JobRecord.from_domain(job, fifo_sequence=sequence))
         created = job.model_copy()
         object.__setattr__(created, "fifo_sequence", sequence)

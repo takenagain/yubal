@@ -2,9 +2,15 @@
 
 from collections.abc import Callable
 from datetime import UTC, datetime
+from importlib import import_module
+from pathlib import Path
 from uuid import UUID
 
-from sqlalchemy import inspect
+import pytest
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
+from pytest import MonkeyPatch
+from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.engine import Engine
 from yubal import PhaseStats
 from yubal_api.db.job_repository import JobRepository
@@ -38,6 +44,133 @@ def test_fifo_sequence_metadata_matches_migration_constraint(engine: Engine) -> 
     )
 
     assert fifo_sequence["nullable"] is False
+
+
+def test_fifo_allocator_metadata_uses_sqlite_autoincrement(engine: Engine) -> None:
+    """The durable allocator table retains sequence history after job pruning."""
+    with engine.connect() as connection:
+        create_sql = connection.execute(
+            text(
+                "SELECT sql FROM sqlite_master "
+                "WHERE type = 'table' AND name = 'job_fifo_sequences'"
+            )
+        ).scalar_one()
+
+    assert "AUTOINCREMENT" in create_sql
+
+
+def test_fifo_sequence_remains_monotonic_after_pruning_highest_terminal_job(
+    job_repository: JobRepository, make_job: Callable[..., Job]
+) -> None:
+    """Pruning cannot cause a later job to reuse the highest FIFO sequence."""
+    job_repository.create(make_job(id="completed", status=JobStatus.COMPLETED))
+    job_repository.create(make_job(id="pending"))
+    job_repository.create(make_job(id="cancelled", status=JobStatus.CANCELLED))
+
+    assert job_repository.prune_oldest_terminal(1) == 2
+
+    created = job_repository.create(make_job(id="new"))
+
+    assert created.fifo_sequence == 4
+
+
+def test_direct_sql_insert_defaults_replace_existing_to_false(engine: Engine) -> None:
+    """The database, rather than the ORM, defaults replace_existing to false."""
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO jobs ("
+                "id, fifo_sequence, url, audio_format, no_cache, source, status, "
+                "progress, created_at"
+                ") VALUES ("
+                ":id, :fifo_sequence, :url, :audio_format, :no_cache, :source, "
+                ":status, :progress, :created_at"
+                ")"
+            ),
+            {
+                "id": "direct-sql",
+                "fifo_sequence": 1,
+                "url": "https://music.youtube.com/playlist?list=direct",
+                "audio_format": "opus",
+                "no_cache": False,
+                "source": "manual",
+                "status": "pending",
+                "progress": 0.0,
+                "created_at": "2026-07-27 12:00:00",
+            },
+        )
+        replace_existing = connection.execute(
+            text("SELECT replace_existing FROM jobs WHERE id = 'direct-sql'")
+        ).scalar_one()
+
+    assert bool(replace_existing) is False
+
+
+def test_migration_creates_durable_allocator_and_server_default(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+    make_job: Callable[..., Job],
+) -> None:
+    """The Alembic schema retains FIFO allocation after pruning and restart."""
+    database_url = f"sqlite:///{tmp_path / 'jobs.db'}"
+    engine = create_engine(database_url)
+    migration = import_module("yubal_api.migrations.versions.c2f9e31a7b44_persist_jobs")
+
+    with engine.begin() as connection:
+        connection.execute(
+            text("CREATE TABLE subscriptions (id CHAR(32) NOT NULL PRIMARY KEY)")
+        )
+        monkeypatch.setattr(
+            migration,
+            "op",
+            Operations(MigrationContext.configure(connection)),
+        )
+        migration.upgrade()
+        allocator_sql = connection.execute(
+            text(
+                "SELECT sql FROM sqlite_master "
+                "WHERE type = 'table' AND name = 'job_fifo_sequences'"
+            )
+        ).scalar_one()
+        connection.execute(
+            text(
+                "INSERT INTO jobs ("
+                "id, fifo_sequence, url, audio_format, no_cache, source, status, "
+                "progress, created_at"
+                ") VALUES ("
+                ":id, :fifo_sequence, :url, :audio_format, :no_cache, :source, "
+                ":status, :progress, :created_at"
+                ")"
+            ),
+            {
+                "id": "direct-migration",
+                "fifo_sequence": 999,
+                "url": "https://music.youtube.com/playlist?list=migration",
+                "audio_format": "opus",
+                "no_cache": False,
+                "source": "manual",
+                "status": "completed",
+                "progress": 1.0,
+                "created_at": "2026-07-27 12:00:00",
+            },
+        )
+        replace_existing = connection.execute(
+            text("SELECT replace_existing FROM jobs WHERE id = 'direct-migration'")
+        ).scalar_one()
+
+    assert "AUTOINCREMENT" in allocator_sql
+    assert bool(replace_existing) is False
+
+    repository = JobRepository(engine)
+    first = repository.create(make_job(id="first", status=JobStatus.COMPLETED))
+    assert first.fifo_sequence == 1
+    assert repository.prune_oldest_terminal(0) == 2
+    engine.dispose()
+
+    reopened = JobRepository(create_engine(database_url))
+    second = reopened.create(make_job(id="second"))
+
+    assert second.fifo_sequence == 2
 
 
 def test_round_trip_preserves_nested_pydantic_values(
@@ -106,21 +239,45 @@ def test_delete_removes_existing_job_and_reports_missing_job(
     assert job_repository.delete("missing") is False
 
 
-def test_recover_interrupted_preserves_fifo_and_terminals(
-    job_repository: JobRepository, make_job: Callable[..., Job]
+@pytest.mark.parametrize(
+    "status",
+    [
+        JobStatus.FETCHING_INFO,
+        JobStatus.DOWNLOADING,
+        JobStatus.IMPORTING,
+    ],
+)
+def test_recover_interrupted_resets_every_persisted_interrupted_status(
+    job_repository: JobRepository,
+    make_job: Callable[..., Job],
+    status: JobStatus,
 ) -> None:
-    """Interrupted jobs restart pending while terminal jobs stay terminal."""
-    active = make_job(id="active", status=JobStatus.DOWNLOADING)
-    pending = make_job(id="pending", status=JobStatus.PENDING)
-    cancelled = make_job(id="cancelled", status=JobStatus.CANCELLED)
-    for job in (active, pending, cancelled):
-        job_repository.create(job)
+    """Every persisted interrupted state restarts as a fresh pending job."""
+    active = make_job(id="active", status=status, progress=0.75)
+    active.completed_at = datetime(2026, 7, 27, 12, 0, tzinfo=UTC)
+    job_repository.create(active)
 
     recovered = job_repository.recover_interrupted()
 
-    assert [job.id for job in recovered] == ["active", "pending", "cancelled"]
     assert recovered[0].status == JobStatus.PENDING
-    assert recovered[2].status == JobStatus.CANCELLED
+    assert recovered[0].progress == 0.0
+    assert recovered[0].completed_at is None
+
+
+@pytest.mark.parametrize(
+    "status",
+    [JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.CANCELLED],
+)
+def test_recover_interrupted_preserves_completed_and_failed_jobs(
+    job_repository: JobRepository, make_job: Callable[..., Job], status: JobStatus
+) -> None:
+    """Recovery leaves terminal jobs untouched."""
+    terminal = make_job(id="terminal", status=status, progress=1.0)
+    job_repository.create(terminal)
+
+    recovered = job_repository.recover_interrupted()
+
+    assert recovered == [terminal]
 
 
 def test_find_nonterminal_subscription_returns_its_oldest_open_job(
