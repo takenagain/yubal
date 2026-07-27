@@ -173,7 +173,7 @@ class TestDurability:
             store.transition(job.id, JobStatus.DOWNLOADING, progress=0.5)
 
         unchanged = store.get(job.id)
-        assert unchanged is not None
+        assert unchanged is job
         assert unchanged.status == JobStatus.PENDING
         assert unchanged.progress == 0.0
         assert event_bus.events == []
@@ -202,6 +202,7 @@ class TestDurability:
 
         monkeypatch.undo()
         store.transition(job.id, JobStatus.COMPLETED)
+        assert store.release_active(job.id) is True
         event_bus.events.clear()
 
         def fail_delete(_job_id: str) -> None:
@@ -237,6 +238,88 @@ class TestDurability:
 
         assert [job.id for job in store.get_all()] == [one[0].id, two[0].id]
         assert event_bus.events == []
+
+    def test_active_terminal_job_is_not_deleted_or_cleared_until_release(
+        self,
+        store: JobStore,
+        job_repository: JobRepository,
+        event_bus: RecordingJobEventBus,
+    ) -> None:
+        """Executor cleanup retains the active row despite its terminal state."""
+        created = store.create("https://music.youtube.com/playlist?list=PLactive")
+        assert created is not None
+        job, _ = created
+        store.transition(job.id, JobStatus.COMPLETED)
+        event_bus.events.clear()
+
+        assert store.delete(job.id) is False
+        assert store.clear_finished() == 0
+        assert job_repository.get(job.id) is not None
+        assert store.get(job.id) is job
+        assert event_bus.events == []
+
+        assert store.release_active(job.id) is True
+        assert store.clear_finished() == 1
+        assert job_repository.get(job.id) is None
+        assert event_bus.events == [("cleared", 1)]
+
+    def test_transition_and_cancel_keep_the_created_job_object_identity(
+        self, store: JobStore
+    ) -> None:
+        """Callers holding a job reference observe committed updates in place."""
+        created = store.create("https://music.youtube.com/playlist?list=PLidentity")
+        assert created is not None
+        job, _ = created
+
+        updated = store.transition(job.id, JobStatus.DOWNLOADING, progress=0.5)
+        assert updated is job
+        assert store.get(job.id) is job
+        assert job.status == JobStatus.DOWNLOADING
+        assert job.progress == 0.5
+
+        assert store.cancel(job.id) is True
+        assert store.get(job.id) is job
+        assert job.status == JobStatus.CANCELLED
+
+    def test_mutation_events_observe_the_already_committed_repository_state(
+        self,
+        clock: Any,
+        id_generator: Any,
+        job_repository: JobRepository,
+    ) -> None:
+        """Every event callback sees its corresponding committed database state."""
+
+        class CommitCheckingEventBus(RecordingJobEventBus):
+            def emit_updated(self, job: Any) -> None:
+                assert job_repository.get(job.id) == job
+                super().emit_updated(job)
+
+            def emit_deleted(self, job_id: str) -> None:
+                assert job_repository.get(job_id) is None
+                super().emit_deleted(job_id)
+
+            def emit_cleared(self, count: int) -> None:
+                assert job_repository.list_ordered() == []
+                super().emit_cleared(count)
+
+        checking_bus = CommitCheckingEventBus()
+        job_store = JobStore(
+            clock=clock,
+            id_generator=id_generator,
+            event_bus=checking_bus,
+            repository=job_repository,
+        )
+        first = job_store.create("https://music.youtube.com/playlist?list=PL1")
+        assert first is not None
+        job_store.transition(first[0].id, JobStatus.COMPLETED)
+        assert job_store.release_active(first[0].id) is True
+        assert job_store.delete(first[0].id) is True
+
+        second = job_store.create("https://music.youtube.com/playlist?list=PL2")
+        assert second is not None
+        assert job_store.cancel(second[0].id) is True
+        assert job_store.release_active(second[0].id) is True
+        assert job_store.clear_finished() == 1
 
     def test_duplicate_nonterminal_subscription_returns_existing(
         self, store: JobStore, job_repository: JobRepository
@@ -276,15 +359,16 @@ class TestDurability:
         assert event_bus.events == [("updated", job.id)]
 
         event_bus.events.clear()
+        assert store.release_active(job.id) is True
         assert store.delete(job.id) is True
         assert job_repository.get(job.id) is None
         assert event_bus.events == [("deleted", job.id)]
-        assert store.release_active(job.id) is True
 
         one = store.create("https://music.youtube.com/playlist?list=PL2")
         two = store.create("https://music.youtube.com/playlist?list=PL3")
         assert one is not None and two is not None
         assert store.cancel(one[0].id) is True
+        assert store.release_active(one[0].id) is True
         store.transition(two[0].id, JobStatus.FAILED)
         event_bus.events.clear()
 
@@ -480,6 +564,7 @@ class TestJobLifecycle:
         job, _ = result
 
         store.transition(job.id, JobStatus.COMPLETED)
+        assert store.release_active(job.id) is True
 
         deleted = store.delete(job.id)
         assert deleted is True
@@ -524,6 +609,7 @@ class TestJobLifecycle:
         job, _ = result
 
         store.transition(job.id, status)
+        assert store.release_active(job.id) is True
 
         deleted = store.delete(job.id)
         assert deleted is True

@@ -145,6 +145,8 @@ class JobStore:
         with self._locked():
             if not (job := self._jobs.get(job_id)) or not job.status.is_finished:
                 return False
+            if job_id == self._active_job_id:
+                return False
 
             if not self._persist("delete job", lambda: self._repository.delete(job_id)):
                 return False
@@ -158,7 +160,10 @@ class JobStore:
         """Durably remove all terminal jobs, then emit one cleared event."""
         with self._locked():
             finished_ids = self._persist(
-                "clear finished jobs", self._repository.delete_finished
+                "clear finished jobs",
+                lambda: self._repository.delete_finished(
+                    protected_job_id=self._active_job_id
+                ),
             )
             for job_id in finished_ids:
                 self._remove(job_id)
@@ -200,9 +205,10 @@ class JobStore:
             job = self._persist(
                 "transition job", lambda: self._repository.save(updated)
             )
-            self._jobs[job.id] = job
-            self._event_bus.emit_updated(job)
-            return job
+            self._copy_persisted_state(current, job)
+            self._jobs[current.id] = current
+            self._event_bus.emit_updated(current)
+            return current
 
     def cancel(self, job_id: str) -> bool:
         """Durably mark a job cancelled without releasing the worker slot."""
@@ -213,8 +219,9 @@ class JobStore:
             updated = current.model_copy(deep=True)
             self._apply_updates(updated, status=JobStatus.CANCELLED)
             job = self._persist("cancel job", lambda: self._repository.save(updated))
-            self._jobs[job.id] = job
-            self._event_bus.emit_updated(job)
+            self._copy_persisted_state(current, job)
+            self._jobs[current.id] = current
+            self._event_bus.emit_updated(current)
             return True
 
     # ------------------------------------------------------------------
@@ -271,6 +278,12 @@ class JobStore:
             return True
         except KeyError:
             return False
+
+    @staticmethod
+    def _copy_persisted_state(target: Job, source: Job) -> None:
+        """Apply a committed job snapshot without replacing caller references."""
+        for field_name in Job.model_fields:
+            setattr(target, field_name, getattr(source, field_name))
 
     def _apply_updates(
         self,

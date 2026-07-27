@@ -112,6 +112,19 @@ def test_create_or_reuse_rolls_back_pruning_when_active_job_is_protected(
     ]
 
 
+def test_delete_finished_excludes_the_active_cleanup_job(
+    job_repository: JobRepository, make_job: Callable[..., Job]
+) -> None:
+    """A terminal active job remains durable until its worker releases it."""
+    job_repository.create(make_job(id="active", status=JobStatus.COMPLETED))
+    job_repository.create(make_job(id="old", status=JobStatus.FAILED))
+
+    deleted = job_repository.delete_finished(protected_job_id="active")
+
+    assert deleted == ["old"]
+    assert [job.id for job in job_repository.list_ordered()] == ["active"]
+
+
 def test_direct_sql_insert_defaults_replace_existing_to_false(engine: Engine) -> None:
     """The database, rather than the ORM, defaults replace_existing to false."""
     with engine.begin() as connection:

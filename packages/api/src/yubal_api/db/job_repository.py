@@ -130,14 +130,17 @@ class JobRepository:
             session.delete(record)
         return True
 
-    def delete_finished(self) -> list[str]:
-        """Delete all terminal jobs atomically and return their public IDs."""
+    def delete_finished(self, *, protected_job_id: str | None = None) -> list[str]:
+        """Delete terminal jobs except an optionally active cleanup job."""
         terminal_statuses = [status.value for status in TERMINAL]
         with Session(self._engine) as session, session.begin():
+            statement = select(JobRecord).where(
+                col(JobRecord.status).in_(terminal_statuses)
+            )
+            if protected_job_id is not None:
+                statement = statement.where(JobRecord.id != protected_job_id)
             records = session.exec(
-                select(JobRecord)
-                .where(col(JobRecord.status).in_(terminal_statuses))
-                .order_by(col(JobRecord.fifo_sequence))
+                statement.order_by(col(JobRecord.fifo_sequence))
             ).all()
             ids = [record.id for record in records]
             for record in records:
