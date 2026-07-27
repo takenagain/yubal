@@ -39,7 +39,12 @@ from yubal_api.api.routes import (
     scheduler,
     subscriptions,
 )
-from yubal_api.db import JobRepository, SubscriptionRepository, create_db_engine
+from yubal_api.db import (
+    JobRepository,
+    SubscriptionRepository,
+    TrackRepository,
+    create_db_engine,
+)
 from yubal_api.schemas.jobs import (
     ClearedEvent,
     CreatedEvent,
@@ -48,6 +53,7 @@ from yubal_api.schemas.jobs import (
     UpdatedEvent,
 )
 from yubal_api.schemas.logs import LogEntry
+from yubal_api.services.catalog_service import CatalogService
 from yubal_api.services.job_event_bus import JobEventBus
 from yubal_api.services.job_executor import JobExecutor
 from yubal_api.services.job_store import JobStore
@@ -128,6 +134,7 @@ def run_migrations() -> None:
 def create_services(
     repository: SubscriptionRepository,
     job_repository: JobRepository,
+    track_repository: TrackRepository,
     *,
     executor_class: type[JobExecutor] = JobExecutor,
 ) -> Services:
@@ -178,6 +185,7 @@ def create_services(
         repository=repository,
         playlist_info=playlist_info,
     )
+    catalog_service = CatalogService(track_repository, settings.data)
 
     job_executor = executor_class(
         job_store=job_store,
@@ -191,6 +199,7 @@ def create_services(
         ascii_filenames=settings.ascii_filenames,
         download_ugc=settings.download_ugc,
         subscription_service=subscription_service,
+        catalog_service=catalog_service,
         cache_path=settings.cache_path,
         job_timeout=settings.job_timeout_seconds,
         ytdlp_sleep_requests_seconds=settings.ytdlp_sleep_requests_seconds,
@@ -275,13 +284,15 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # Create services with database repository
     repository = SubscriptionRepository(engine)
     job_repository = JobRepository(engine)
+    track_repository = TrackRepository(engine)
     executor_class = getattr(app.state, "executor_class", JobExecutor)
     if executor_class is JobExecutor:
-        services = create_services(repository, job_repository)
+        services = create_services(repository, job_repository, track_repository)
     else:
         services = create_services(
             repository,
             job_repository,
+            track_repository,
             executor_class=executor_class,
         )
     app.state.services = services

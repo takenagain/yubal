@@ -2,24 +2,41 @@
 
 import asyncio
 import logging
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 from uuid import UUID
 
-from yubal import AudioCodec, CancelToken, cleanup_part_files
+from yubal import (
+    AudioCodec,
+    CancelToken,
+    DownloadResult,
+    TrackMetadata,
+    cleanup_part_files,
+)
 
 from yubal_api.domain.enums import JobSource, JobStatus, ProgressStep
 from yubal_api.domain.job import ContentInfo, Job
 from yubal_api.services.protocols import JobCreateResult, JobExecutionStore
 from yubal_api.services.subscription_service import SubscriptionService
-from yubal_api.services.sync_service import SyncService
+from yubal_api.services.sync_service import SyncCallbacks, SyncService
 
 logger = logging.getLogger(__name__)
 
 PROGRESS_COMPLETE = 100.0
 DEFAULT_DRAIN_TIMEOUT_SECONDS = 30.0
+
+
+class CatalogEventSink(Protocol):
+    """The narrow catalog event surface required by subscription job execution."""
+
+    def replace_membership(
+        self, subscription_id: UUID, tracks: Sequence[TrackMetadata]
+    ) -> None: ...
+
+    def record_result(self, result: DownloadResult) -> object: ...
 
 
 class JobExecutor:
@@ -55,6 +72,7 @@ class JobExecutor:
         ascii_filenames: bool = False,
         download_ugc: bool = False,
         subscription_service: SubscriptionService | None = None,
+        catalog_service: CatalogEventSink | None = None,
         cache_path: Path | None = None,
         job_timeout: float = 1800,
         ytdlp_sleep_requests_seconds: float = 0.0,
@@ -85,6 +103,7 @@ class JobExecutor:
             ascii_filenames: Whether to transliterate unicode to ASCII in filenames.
             download_ugc: Whether to download UGC tracks to _Unofficial folder.
             subscription_service: Optional service to update subscription metadata.
+            catalog_service: Optional service persisting subscription catalog events.
             cache_path: Optional directory for extraction cache.
             job_timeout: Maximum execution time per job in seconds.
         """
@@ -99,6 +118,7 @@ class JobExecutor:
         self._ascii_filenames = ascii_filenames
         self._download_ugc = download_ugc
         self._subscription_service = subscription_service
+        self._catalog_service = catalog_service
         self._cache_path = cache_path
         self._job_timeout = job_timeout
         self._ytdlp_sleep_requests_seconds = ytdlp_sleep_requests_seconds
@@ -334,6 +354,20 @@ class JobExecutor:
                     )
 
                 # Run sync in thread pool
+                callbacks = None
+                catalog_service = self._catalog_service
+                if subscription_id is not None and catalog_service is not None:
+
+                    def on_extracted(tracks: Sequence[TrackMetadata]) -> None:
+                        catalog_service.replace_membership(subscription_id, tracks)
+
+                    def on_result(result: DownloadResult) -> None:
+                        catalog_service.record_result(result)
+
+                    callbacks = SyncCallbacks(
+                        on_extracted=on_extracted,
+                        on_result=on_result,
+                    )
                 sync_service = SyncService(
                     self._base_path,
                     self._audio_format,
@@ -358,14 +392,25 @@ class JobExecutor:
                     self._ytmusicapi_retry_backoff_base_seconds,
                     self._ytmusicapi_retry_backoff_max_seconds,
                 )
-                result = await asyncio.to_thread(
-                    sync_service.run,
-                    url,
-                    on_progress,
-                    cancel_token,
-                    max_items,
-                    no_cache,
-                )
+                if callbacks is None:
+                    result = await asyncio.to_thread(
+                        sync_service.run,
+                        url,
+                        on_progress,
+                        cancel_token,
+                        max_items,
+                        no_cache,
+                    )
+                else:
+                    result = await asyncio.to_thread(
+                        sync_service.run,
+                        url,
+                        on_progress,
+                        cancel_token,
+                        max_items,
+                        no_cache,
+                        callbacks=callbacks,
+                    )
 
                 # Handle result (cancelled status already set by cancel_job API)
                 if cancel_token.is_cancelled:

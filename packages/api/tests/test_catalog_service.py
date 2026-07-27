@@ -1,0 +1,306 @@
+"""Catalog ingestion tests for completed playlist extraction and local audio."""
+
+import sys
+from collections.abc import Callable
+from pathlib import Path
+from types import SimpleNamespace
+from uuid import UUID
+
+import pytest
+from sqlalchemy.engine import Engine
+from yubal.models.enums import DownloadStatus, SkipReason, VideoType
+from yubal.models.results import DownloadResult
+from yubal.models.track import TrackMetadata
+from yubal_api.db.subscription import Subscription, SubscriptionType
+from yubal_api.db.subscription_repository import SubscriptionRepository
+from yubal_api.db.track_repository import TrackRepository
+from yubal_api.services.catalog_service import (
+    AudioProperties,
+    CatalogService,
+    library_relative,
+)
+
+SUBSCRIPTION_ID = UUID("00000000-0000-0000-0000-000000000101")
+
+
+def metadata(
+    source_video_id: str,
+    *,
+    atv_video_id: str | None = None,
+    omv_video_id: str | None = None,
+    title: str = "Song",
+) -> TrackMetadata:
+    """Build source metadata with deliberately distinct candidate video IDs."""
+    return TrackMetadata(
+        source_video_id=source_video_id,
+        atv_video_id=atv_video_id,
+        omv_video_id=omv_video_id,
+        title=title,
+        artists=["Artist One", "Artist Two"],
+        album="Album",
+        album_artists=["Album Artist"],
+        year="2024",
+        cover_url="https://example.test/cover.jpg",
+        duration_seconds=241,
+        video_type=VideoType.ATV,
+    )
+
+
+@pytest.fixture
+def catalog_repository(engine: Engine) -> TrackRepository:
+    """Create a real catalog repository with one valid subscription parent."""
+    SubscriptionRepository(engine).create(
+        Subscription(
+            id=SUBSCRIPTION_ID,
+            type=SubscriptionType.PLAYLIST,
+            url="https://music.youtube.com/playlist?list=catalog",
+            name="Catalog playlist",
+        )
+    )
+    return TrackRepository(engine)
+
+
+@pytest.fixture
+def make_catalog_service(
+    catalog_repository: TrackRepository, tmp_path: Path
+) -> Callable[[Callable[[Path], AudioProperties]], CatalogService]:
+    """Build the service with a narrow in-process audio probe double."""
+    base_path = tmp_path / "library"
+    base_path.mkdir()
+
+    def make(probe: Callable[[Path], AudioProperties]) -> CatalogService:
+        return CatalogService(catalog_repository, base_path, audio_prober=probe)
+
+    return make
+
+
+def measured_audio(_path: Path) -> AudioProperties:
+    """Return hand-written measurements, avoiding media tooling in unit tests."""
+    return AudioProperties(
+        codec="opus", bitrate_kbps=192.4, sample_rate_hz=48_000, channels=2
+    )
+
+
+def test_replace_membership_uses_canonical_download_id_and_positions(
+    make_catalog_service: Callable[[Callable[[Path], AudioProperties]], CatalogService],
+) -> None:
+    """ATV IDs, not source IDs, are catalog keys while duplicate occurrences remain."""
+    service = make_catalog_service(measured_audio)
+    extracted = [
+        metadata("source-1", omv_video_id="omv-1", atv_video_id="atv-1"),
+        metadata("source-2", omv_video_id="omv-2"),
+        metadata("source-1", omv_video_id="omv-1", atv_video_id="atv-1"),
+    ]
+
+    service.replace_membership(SUBSCRIPTION_ID, extracted)
+
+    rows = service.list_membership(SUBSCRIPTION_ID)
+    assert [(row.position, row.video_id) for row in rows.items] == [
+        (1, "atv-1"),
+        (2, "omv-2"),
+        (3, "atv-1"),
+    ]
+    assert (
+        rows.items[0].title,
+        rows.items[0].artist,
+        rows.items[0].album,
+        rows.items[0].album_artist,
+        rows.items[0].year,
+        rows.items[0].duration_seconds,
+        rows.items[0].thumbnail_url,
+    ) == (
+        "Song",
+        "Artist One / Artist Two",
+        "Album",
+        "Album Artist",
+        2024,
+        241,
+        "https://example.test/cover.jpg",
+    )
+
+
+def test_success_and_skip_existing_record_relative_path_and_quality(
+    make_catalog_service: Callable[[Callable[[Path], AudioProperties]], CatalogService],
+    tmp_path: Path,
+) -> None:
+    """Saved and verified existing files both become measured downloaded rows."""
+    service = make_catalog_service(measured_audio)
+    track = metadata("source", atv_video_id="canonical")
+    service.replace_membership(SUBSCRIPTION_ID, [track])
+    output = tmp_path / "library" / "Artist" / "Song.opus"
+    output.parent.mkdir()
+    output.touch()
+
+    service.record_result(
+        DownloadResult(track=track, status=DownloadStatus.SUCCESS, output_path=output)
+    )
+    service.record_result(
+        DownloadResult(
+            track=track,
+            status=DownloadStatus.SKIPPED,
+            skip_reason=SkipReason.FILE_EXISTS,
+            output_path=output,
+        )
+    )
+
+    recorded = service.get("canonical")
+    assert recorded is not None
+    assert (
+        recorded.download_status,
+        recorded.output_path,
+        recorded.codec,
+        recorded.bitrate_kbps,
+        recorded.sample_rate_hz,
+        recorded.channels,
+    ) == ("downloaded", "Artist/Song.opus", "opus", 192.4, 48_000, 2)
+
+
+def test_failed_result_uses_canonical_id_and_preserves_previous_audio_facts(
+    make_catalog_service: Callable[[Callable[[Path], AudioProperties]], CatalogService],
+    tmp_path: Path,
+) -> None:
+    """A retry failure updates only bounded display-safe error facts for the ATV row."""
+    service = make_catalog_service(measured_audio)
+    track = metadata("source", atv_video_id="canonical")
+    service.replace_membership(SUBSCRIPTION_ID, [track])
+    output = tmp_path / "library" / "Song.opus"
+    output.touch()
+    service.record_result(
+        DownloadResult(track=track, status=DownloadStatus.SUCCESS, output_path=output)
+    )
+
+    service.record_result(
+        DownloadResult(
+            track=track,
+            status=DownloadStatus.FAILED,
+            error="network token=secret cookie:abc authorization=Bearer xyz\n"
+            + "x" * 1_000,
+        )
+    )
+
+    recorded = service.get("canonical")
+    assert recorded is not None
+    assert recorded.download_status == "failed"
+    assert recorded.output_path == "Song.opus"
+    assert recorded.codec == "opus"
+    assert recorded.last_error is not None
+    assert "secret" not in recorded.last_error
+    assert "abc" not in recorded.last_error
+    assert "xyz" not in recorded.last_error
+    assert "\n" not in recorded.last_error
+    assert len(recorded.last_error) <= 500
+
+
+def test_other_result_without_path_does_not_invent_a_download(
+    make_catalog_service: Callable[[Callable[[Path], AudioProperties]], CatalogService],
+) -> None:
+    """A skip unrelated to an existing output must leave catalog state untouched."""
+    service = make_catalog_service(measured_audio)
+    track = metadata("source", atv_video_id="canonical")
+    service.replace_membership(SUBSCRIPTION_ID, [track])
+
+    service.record_result(
+        DownloadResult(
+            track=track,
+            status=DownloadStatus.SKIPPED,
+            skip_reason=SkipReason.UGC,
+        )
+    )
+
+    recorded = service.get("canonical")
+    assert recorded is not None
+    assert (recorded.download_status, recorded.output_path) == ("unknown", None)
+
+
+def test_probe_failure_keeps_successful_path_with_unknown_quality(
+    make_catalog_service: Callable[[Callable[[Path], AudioProperties]], CatalogService],
+    tmp_path: Path,
+) -> None:
+    """A corrupt local file cannot fail an otherwise completed download."""
+
+    def failing_probe(_path: Path) -> AudioProperties:
+        raise ValueError("unsupported fixture")
+
+    service = make_catalog_service(failing_probe)
+    track = metadata("source", atv_video_id="canonical")
+    service.replace_membership(SUBSCRIPTION_ID, [track])
+    output = tmp_path / "library" / "Song.opus"
+    output.touch()
+
+    service.record_result(
+        DownloadResult(track=track, status=DownloadStatus.SUCCESS, output_path=output)
+    )
+    recorded = service.probe_existing("canonical", output)
+
+    assert recorded.output_path == "Song.opus"
+    assert recorded.download_status == "downloaded"
+    assert (
+        recorded.codec,
+        recorded.bitrate_kbps,
+        recorded.sample_rate_hz,
+        recorded.channels,
+    ) == (None, None, None, None)
+
+
+@pytest.mark.parametrize("kind", ["missing", "directory"])
+def test_probe_existing_rejects_non_files_without_losing_prior_catalog_facts(
+    make_catalog_service: Callable[[Callable[[Path], AudioProperties]], CatalogService],
+    tmp_path: Path,
+    kind: str,
+) -> None:
+    """A vanished FILE_EXISTS target must not create a false downloaded row."""
+    service = make_catalog_service(measured_audio)
+    track = metadata("source", atv_video_id="canonical")
+    service.replace_membership(SUBSCRIPTION_ID, [track])
+    previous = tmp_path / "library" / "good.opus"
+    previous.touch()
+    service.record_result(
+        DownloadResult(track=track, status=DownloadStatus.SUCCESS, output_path=previous)
+    )
+    invalid = tmp_path / "library" / "missing.opus"
+    if kind == "directory":
+        invalid.mkdir()
+
+    with pytest.raises(ValueError, match="regular file"):
+        service.probe_existing("canonical", invalid)
+
+    recorded = service.get("canonical")
+    assert recorded is not None
+    assert (recorded.output_path, recorded.codec, recorded.download_status) == (
+        "good.opus",
+        "opus",
+        "downloaded",
+    )
+
+
+def test_library_relative_rejects_outside_and_symlink_escape(tmp_path: Path) -> None:
+    """Resolved containment blocks direct traversal and symlink escapes."""
+    library = tmp_path / "library"
+    outside = tmp_path / "outside"
+    library.mkdir()
+    outside.mkdir()
+    escaped_link = library / "escaped"
+    escaped_link.symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(ValueError, match="outside"):
+        library_relative(library, outside / "song.opus")
+    with pytest.raises(ValueError, match="outside"):
+        library_relative(library, escaped_link / "song.opus")
+
+
+def test_production_probe_normalizes_mediafile_technical_properties(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The MediaFile adapter normalizes and exposes saved-audio facts."""
+    path = tmp_path / "song.opus"
+    path.touch()
+    media = SimpleNamespace(
+        format="Opus", bitrate=192_400, samplerate=48_000, channels=2
+    )
+    monkeypatch.setitem(
+        sys.modules, "mediafile", SimpleNamespace(MediaFile=lambda _path: media)
+    )
+
+    from yubal_api.services.catalog_service import probe_audio
+
+    assert probe_audio(path) == AudioProperties("opus", 192.4, 48_000, 2)

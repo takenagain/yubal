@@ -2,6 +2,7 @@
 
 import json
 import logging
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Protocol, cast
 from unittest.mock import MagicMock
@@ -271,6 +272,213 @@ class TestPipelineCancellation:
         mock_extractor.extract.assert_called_once()
         call_kwargs = mock_extractor.extract.call_args
         assert call_kwargs.kwargs.get("cancel_token") is token
+
+
+class TestCatalogCallbacks:
+    """Dependency-free pipeline callback contracts for catalog consumers."""
+
+    def test_callbacks_fire_once_after_complete_extraction_and_for_each_result(
+        self,
+        single_track_metadata: TrackMetadata,
+        single_track_playlist_info: PlaylistInfo,
+        tmp_path: Path,
+    ) -> None:
+        """Catalog callbacks see extraction before emitted download outcomes."""
+        config = PlaylistDownloadConfig(
+            download=DownloadConfig(base_path=tmp_path),
+            generate_m3u=False,
+            save_cover=False,
+        )
+        extractor = MagicMock()
+        extractor.extract.return_value = iter(
+            [
+                ExtractProgress(
+                    current=1,
+                    total=1,
+                    playlist_total=1,
+                    skipped_by_reason={},
+                    track=single_track_metadata,
+                    playlist_info=single_track_playlist_info,
+                )
+            ]
+        )
+        skipped = DownloadResult(
+            track=single_track_metadata,
+            status=DownloadStatus.SKIPPED,
+            skip_reason=SkipReason.FILE_EXISTS,
+            output_path=tmp_path / "already.opus",
+        )
+        downloader = MagicMock()
+        downloader.download_tracks.return_value = iter(
+            [DownloadProgress(current=1, total=1, result=skipped)]
+        )
+        events: list[tuple[str, object]] = []
+
+        service = PlaylistDownloadService(
+            config=config,
+            extractor=extractor,
+            downloader=downloader,
+            composer=MagicMock(compose=MagicMock(return_value=ArtifactPaths())),
+            on_extracted=lambda tracks: events.append(("extracted", tuple(tracks))),
+            on_result=lambda result: events.append(("result", result)),
+        )
+
+        list(service.download_playlist("https://music.youtube.com/playlist?list=test"))
+
+        assert events == [("extracted", (single_track_metadata,)), ("result", skipped)]
+
+    def test_extraction_callback_never_runs_after_partial_extraction_error(
+        self,
+        single_track_metadata: TrackMetadata,
+        single_track_playlist_info: PlaylistInfo,
+        tmp_path: Path,
+    ) -> None:
+        """Partial extraction retains the prior snapshot by emitting no callback."""
+        config = PlaylistDownloadConfig(
+            download=DownloadConfig(base_path=tmp_path),
+            generate_m3u=False,
+            save_cover=False,
+        )
+        extractor = MagicMock()
+
+        def partial_extraction() -> Iterator[ExtractProgress]:
+            yield ExtractProgress(
+                current=1,
+                total=2,
+                playlist_total=2,
+                skipped_by_reason={},
+                track=single_track_metadata,
+                playlist_info=single_track_playlist_info,
+            )
+            raise RuntimeError("source disconnected")
+
+        extractor.extract.return_value = partial_extraction()
+        extracted: list[tuple[TrackMetadata, ...]] = []
+        service = PlaylistDownloadService(
+            config=config,
+            extractor=extractor,
+            on_extracted=lambda tracks: extracted.append(tuple(tracks)),
+        )
+
+        with pytest.raises(RuntimeError, match="source disconnected"):
+            list(
+                service.download_playlist(
+                    "https://music.youtube.com/playlist?list=test"
+                )
+            )
+
+        assert extracted == []
+
+    def test_extraction_callback_never_runs_for_empty_extraction(
+        self, tmp_path: Path
+    ) -> None:
+        """An empty source has no complete catalog snapshot to replace."""
+        config = PlaylistDownloadConfig(download=DownloadConfig(base_path=tmp_path))
+        extracted: list[tuple[TrackMetadata, ...]] = []
+        service = PlaylistDownloadService(
+            config=config,
+            extractor=MagicMock(extract=MagicMock(return_value=iter([]))),
+            on_extracted=lambda tracks: extracted.append(tuple(tracks)),
+        )
+
+        list(service.download_playlist("https://music.youtube.com/playlist?list=test"))
+
+        assert extracted == []
+
+    def test_callback_error_propagates_and_prevents_completion(
+        self,
+        single_track_metadata: TrackMetadata,
+        single_track_playlist_info: PlaylistInfo,
+        tmp_path: Path,
+    ) -> None:
+        """Persistence callback failures surface instead of losing catalog data."""
+        config = PlaylistDownloadConfig(download=DownloadConfig(base_path=tmp_path))
+        extractor = MagicMock()
+        extractor.extract.return_value = iter(
+            [
+                ExtractProgress(
+                    current=1,
+                    total=1,
+                    playlist_total=1,
+                    skipped_by_reason={},
+                    track=single_track_metadata,
+                    playlist_info=single_track_playlist_info,
+                )
+            ]
+        )
+        service = PlaylistDownloadService(
+            config=config,
+            extractor=extractor,
+            on_extracted=lambda _tracks: (_ for _ in ()).throw(
+                RuntimeError("catalog unavailable")
+            ),
+        )
+
+        with pytest.raises(RuntimeError, match="catalog unavailable"):
+            list(
+                service.download_playlist(
+                    "https://music.youtube.com/playlist?list=test"
+                )
+            )
+        assert service.get_result() is None
+
+    def test_result_callback_error_propagates_and_prevents_completion(
+        self,
+        single_track_metadata: TrackMetadata,
+        single_track_playlist_info: PlaylistInfo,
+        tmp_path: Path,
+    ) -> None:
+        """A per-result failure cannot hide behind a completed playlist."""
+        config = PlaylistDownloadConfig(download=DownloadConfig(base_path=tmp_path))
+        extractor = MagicMock(
+            extract=MagicMock(
+                return_value=iter(
+                    [
+                        ExtractProgress(
+                            current=1,
+                            total=1,
+                            playlist_total=1,
+                            skipped_by_reason={},
+                            track=single_track_metadata,
+                            playlist_info=single_track_playlist_info,
+                        )
+                    ]
+                )
+            )
+        )
+        downloader = MagicMock(
+            download_tracks=MagicMock(
+                return_value=iter(
+                    [
+                        DownloadProgress(
+                            current=1,
+                            total=1,
+                            result=DownloadResult(
+                                track=single_track_metadata,
+                                status=DownloadStatus.FAILED,
+                                error="upstream failure",
+                            ),
+                        )
+                    ]
+                )
+            )
+        )
+        service = PlaylistDownloadService(
+            config=config,
+            extractor=extractor,
+            downloader=downloader,
+            on_result=lambda _result: (_ for _ in ()).throw(
+                RuntimeError("catalog write failed")
+            ),
+        )
+
+        with pytest.raises(RuntimeError, match="catalog write failed"):
+            list(
+                service.download_playlist(
+                    "https://music.youtube.com/playlist?list=test"
+                )
+            )
+        assert service.get_result() is None
 
 
 class TestPlaylistResume:

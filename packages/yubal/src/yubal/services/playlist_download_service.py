@@ -1,7 +1,7 @@
 """High-level playlist download pipeline."""
 
 import logging
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import nullcontext
 from pathlib import Path
 
@@ -89,6 +89,8 @@ class PlaylistDownloadService:
         composer: PlaylistArtifactsProtocol | None = None,
         replaygain: ReplayGainProtocol | None = None,
         cookies_path: Path | None = None,
+        on_extracted: Callable[[Sequence[TrackMetadata]], None] | None = None,
+        on_result: Callable[[DownloadResult], None] | None = None,
     ) -> None:
         """Initialize the service.
 
@@ -100,6 +102,8 @@ class PlaylistDownloadService:
             composer: Optional composer (creates default if not provided).
             replaygain: Optional ReplayGain service (creates default if not provided).
             cookies_path: Optional path to cookies.txt for authentication.
+            on_extracted: Optional callback after a complete non-empty extraction.
+            on_result: Optional callback for every emitted download result.
         """
         self._config = config
 
@@ -134,6 +138,8 @@ class PlaylistDownloadService:
 
         # Store last result for retrieval after iteration
         self._last_result: PlaylistDownloadResult | None = None
+        self._on_extracted = on_extracted
+        self._on_result = on_result
 
     # ============================================================================
     # PUBLIC API - Main entry points for playlist downloads
@@ -187,6 +193,7 @@ class PlaylistDownloadService:
         """
         # Check for cancellation before starting
         self._check_cancellation(cancel_token)
+        self._last_result = None
 
         # Log pipeline start
         logger.info(
@@ -246,6 +253,9 @@ class PlaylistDownloadService:
                 if cache_path is not None:
                     logger.info("Persisted playlist resume metadata: %s", cache_path)
 
+            if self._on_extracted is not None:
+                self._on_extracted(extracted_tracks)
+
             # Phase 2: Download tracks to disk
             download_results: list[DownloadResult] = []
 
@@ -253,6 +263,8 @@ class PlaylistDownloadService:
                 extracted_tracks, cancel_token
             ):
                 download_results.append(result)
+                if self._on_result is not None:
+                    self._on_result(result)
                 yield progress
 
             # Log download statistics

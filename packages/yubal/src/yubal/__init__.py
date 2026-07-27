@@ -28,6 +28,7 @@ Examples:
     ```
 """
 
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 # Internal imports (not exported)
@@ -153,6 +154,9 @@ def create_downloader(
 def create_playlist_downloader(
     config: PlaylistDownloadConfig,
     cookies_path: Path | None = None,
+    *,
+    on_extracted: Callable[[Sequence[TrackMetadata]], None] | None = None,
+    on_result: Callable[[DownloadResult], None] | None = None,
 ) -> PlaylistDownloadService:
     """Create a configured playlist download service.
 
@@ -162,7 +166,9 @@ def create_playlist_downloader(
     Args:
         config: Playlist download configuration.
         cookies_path: Optional path to cookies.txt for YouTube Music authentication.
-                     Enables access to private playlists when provided.
+                    Enables access to private playlists when provided.
+        on_extracted: Optional callback after a complete non-empty extraction.
+        on_result: Optional callback for each emitted download result.
 
     Returns:
         A configured PlaylistDownloadService instance.
@@ -190,7 +196,12 @@ def create_playlist_downloader(
         service = create_playlist_downloader(config, cookies_path=Path("cookies.txt"))
         ```
     """
-    return PlaylistDownloadService(config, cookies_path=cookies_path)
+    return PlaylistDownloadService(
+        config,
+        cookies_path=cookies_path,
+        on_extracted=on_extracted,
+        on_result=on_result,
+    )
 
 
 __all__ = [

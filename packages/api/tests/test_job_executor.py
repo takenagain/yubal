@@ -489,6 +489,8 @@ class TestExecutorCacheControl:
             _cancel_token: Any,
             _max_items: int | None,
             no_cache: bool,
+            *,
+            callbacks: Any = None,
         ) -> SyncResult:
             captured.append(no_cache)
             return SyncResult(success=True)
@@ -501,3 +503,141 @@ class TestExecutorCacheControl:
         await executor._run_job("test-job", "https://example.com", no_cache=True)
 
         assert captured == [True]
+
+
+@pytest.mark.enable_socket
+class TestExecutorCatalogCallbacks:
+    """Catalog persistence is attached only to subscription-backed job runs."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("subscription_id", [UUID(int=7), None])
+    async def test_catalog_callbacks_require_subscription_and_catalog_service(
+        self,
+        subscription_id: UUID | None,
+        tmp_path: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Manual URL jobs never accidentally write a playlist catalog."""
+        store = FakeJobStore()
+
+        class CatalogDouble:
+            def replace_membership(
+                self, _subscription_id: UUID, _tracks: object
+            ) -> None:
+                return None
+
+            def record_result(self, _result: object) -> None:
+                return None
+
+        catalog_service: Any = CatalogDouble()
+        executor = JobExecutor(
+            job_store=store,
+            base_path=tmp_path,
+            catalog_service=catalog_service,
+        )
+        observed_callbacks: list[Any] = []
+
+        def capture_run(
+            _self: Any,
+            _url: str,
+            _on_progress: Any,
+            _cancel_token: Any,
+            _max_items: int | None,
+            _no_cache: bool,
+            *,
+            callbacks: Any = None,
+        ) -> SyncResult:
+            observed_callbacks.append(callbacks)
+            return SyncResult(success=True)
+
+        monkeypatch.setattr(
+            "yubal_api.services.job_executor.SyncService.run",
+            capture_run,
+        )
+
+        await executor._run_job(
+            "test-job", "https://example.com", subscription_id=subscription_id
+        )
+
+        assert (observed_callbacks[0] is not None) is (subscription_id is not None)
+
+    @pytest.mark.asyncio
+    async def test_catalog_callbacks_call_membership_before_download_results(
+        self, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Executor supplies subscription-bound catalog callbacks as one unit."""
+        store = FakeJobStore()
+        calls: list[tuple[str, object]] = []
+
+        class CatalogDouble:
+            def replace_membership(self, subscription_id: UUID, tracks: object) -> None:
+                calls.append(("extracted", (subscription_id, tracks)))
+
+            def record_result(self, result: object) -> None:
+                calls.append(("result", result))
+
+        executor = JobExecutor(
+            job_store=store,
+            base_path=tmp_path,
+            catalog_service=CatalogDouble(),
+        )
+        subscription_id = UUID(int=9)
+        extracted = object()
+        result = object()
+
+        def run_with_callbacks(
+            _self: Any,
+            _url: str,
+            _on_progress: Any,
+            _cancel_token: Any,
+            _max_items: int | None,
+            _no_cache: bool,
+            *,
+            callbacks: Any = None,
+        ) -> SyncResult:
+            assert callbacks is not None
+            callbacks.on_extracted(extracted)
+            callbacks.on_result(result)
+            return SyncResult(success=True)
+
+        monkeypatch.setattr(
+            "yubal_api.services.job_executor.SyncService.run",
+            run_with_callbacks,
+        )
+
+        await executor._run_job(
+            "test-job", "https://example.com", subscription_id=subscription_id
+        )
+
+        assert calls == [
+            ("extracted", (subscription_id, extracted)),
+            ("result", result),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_executor_keeps_legacy_sync_run_signature_without_callbacks(
+        self, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """No catalog sink preserves old SyncService.run overrides."""
+        store = FakeJobStore()
+        executor = JobExecutor(job_store=store, base_path=tmp_path)
+        calls: list[bool] = []
+
+        def legacy_run(
+            _self: Any,
+            _url: str,
+            _on_progress: Any,
+            _cancel_token: Any,
+            _max_items: int | None,
+            no_cache: bool,
+        ) -> SyncResult:
+            calls.append(no_cache)
+            return SyncResult(success=True)
+
+        monkeypatch.setattr(
+            "yubal_api.services.job_executor.SyncService.run", legacy_run
+        )
+
+        await executor._run_job("test-job", "https://example.com", no_cache=True)
+
+        assert calls == [True]

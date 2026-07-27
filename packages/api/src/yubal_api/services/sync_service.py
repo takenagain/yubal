@@ -6,7 +6,7 @@ Handles playlists, albums, and single tracks.
 """
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -17,6 +17,7 @@ from yubal import (
     CancellationError,
     CancelToken,
     DownloadConfig,
+    DownloadResult,
     DownloadStatus,
     PhaseStats,
     PlaylistDownloadConfig,
@@ -38,6 +39,14 @@ logger = logging.getLogger(__name__)
 ProgressCallback = Callable[
     [ProgressStep, str, float | None, dict[str, Any] | None], None
 ]
+
+
+@dataclass(frozen=True, slots=True)
+class SyncCallbacks:
+    """Optional persistence callbacks attached to one API sync operation."""
+
+    on_extracted: Callable[[Sequence[TrackMetadata]], None] | None = None
+    on_result: Callable[[DownloadResult], None] | None = None
 
 
 # -----------------------------------------------------------------------------
@@ -302,6 +311,8 @@ class SyncService:
         cancel_token: CancelToken,
         max_items: int | None = None,
         no_cache: bool = False,
+        *,
+        callbacks: SyncCallbacks | None = None,
     ) -> SyncResult:
         """Execute the full extraction and download workflow.
 
@@ -355,6 +366,7 @@ class SyncService:
             ytmusicapi_retry_backoff_max_seconds=(
                 self.ytmusicapi_retry_backoff_max_seconds
             ),
+            callbacks=callbacks,
         )
         return workflow.execute()
 
@@ -400,6 +412,7 @@ class _SyncWorkflow:
     ytmusicapi_max_retries: int
     ytmusicapi_retry_backoff_base_seconds: float
     ytmusicapi_retry_backoff_max_seconds: float
+    callbacks: SyncCallbacks | None
 
     # Workflow state
     content_info: ContentInfo | None = field(default=None, init=False)
@@ -472,7 +485,12 @@ class _SyncWorkflow:
                 retry_backoff_max_seconds=(self.ytmusicapi_retry_backoff_max_seconds),
             ),
         )
-        return create_playlist_downloader(config, cookies_path=self.cookies_path)
+        return create_playlist_downloader(
+            config,
+            cookies_path=self.cookies_path,
+            on_extracted=(self.callbacks.on_extracted if self.callbacks else None),
+            on_result=(self.callbacks.on_result if self.callbacks else None),
+        )
 
     def _handle_progress(self, progress: PlaylistProgress) -> None:
         """Route progress update to appropriate phase handler."""

@@ -1,10 +1,10 @@
 """Tests for SyncService audio quality propagation."""
 
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from yubal import AudioCodec, DownloadConfig
-from yubal_api.services.sync_service import SyncService
+from yubal_api.services.sync_service import SyncCallbacks, SyncService
 
 
 class TestSyncServiceAudioQuality:
@@ -87,3 +87,32 @@ class TestSyncServiceAudioQuality:
 
             config = mock_create.call_args[0][0]
             assert config.no_cache is True
+
+    def test_callbacks_are_forwarded_to_the_core_downloader(
+        self, tmp_path: Path
+    ) -> None:
+        """API callbacks adapt to yubal's dependency-free hooks."""
+        service = SyncService(base_path=tmp_path, audio_format="opus")
+        callbacks = SyncCallbacks(
+            on_extracted=lambda _tracks: None,
+            on_result=lambda _result: None,
+        )
+
+        with patch(
+            "yubal_api.services.sync_service.create_playlist_downloader"
+        ) as mock_create:
+            downloader = MagicMock()
+            downloader.download_playlist.return_value = iter([])
+            downloader.get_result.return_value = None
+            mock_create.return_value = downloader
+
+            result = service.run(
+                "https://example.com",
+                None,
+                __import__("yubal").CancelToken(),
+                callbacks=callbacks,
+            )
+
+        assert result.success is False
+        assert mock_create.call_args.kwargs["on_extracted"] is callbacks.on_extracted
+        assert mock_create.call_args.kwargs["on_result"] is callbacks.on_result
