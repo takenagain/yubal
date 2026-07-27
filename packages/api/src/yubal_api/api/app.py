@@ -62,6 +62,7 @@ from yubal_api.services.playlist_info_service import PlaylistInfoService
 from yubal_api.services.scheduler import Scheduler
 from yubal_api.services.shutdown_coordinator import ShutdownCoordinator
 from yubal_api.services.subscription_service import SubscriptionService
+from yubal_api.services.track_download_service import create_track_download_service
 from yubal_api.settings import get_settings
 
 # Global reference for shutdown suppression
@@ -186,6 +187,36 @@ def create_services(
         playlist_info=playlist_info,
     )
     catalog_service = CatalogService(track_repository, settings.data)
+    track_download_service = create_track_download_service(
+        catalog_service,
+        settings.data,
+        settings.audio_format,
+        audio_quality=int(settings.audio_quality),
+        cookies_path=settings.cookies_file,
+        fetch_lyrics=settings.fetch_lyrics,
+        ytmusic_lyrics_fallback=settings.ytmusic_lyrics_fallback,
+        apply_replaygain=settings.replaygain,
+        ascii_filenames=settings.ascii_filenames,
+        download_ugc=settings.download_ugc,
+        ytdlp_sleep_requests_seconds=settings.ytdlp_sleep_requests_seconds,
+        ytdlp_sleep_interval_seconds=settings.ytdlp_sleep_interval_seconds,
+        ytdlp_max_sleep_interval_seconds=settings.ytdlp_max_sleep_interval_seconds,
+        ytdlp_max_retries=settings.ytdlp_max_retries,
+        ytdlp_retry_backoff_base_seconds=(settings.ytdlp_retry_backoff_base_seconds),
+        ytdlp_retry_backoff_max_seconds=settings.ytdlp_retry_backoff_max_seconds,
+        ytmusicapi_sleep_min_seconds=settings.ytmusicapi_sleep_min_seconds,
+        ytmusicapi_sleep_max_seconds=settings.ytmusicapi_sleep_max_seconds,
+        ytmusicapi_request_timeout_seconds=(
+            settings.ytmusicapi_request_timeout_seconds
+        ),
+        ytmusicapi_max_retries=settings.ytmusicapi_max_retries,
+        ytmusicapi_retry_backoff_base_seconds=(
+            settings.ytmusicapi_retry_backoff_base_seconds
+        ),
+        ytmusicapi_retry_backoff_max_seconds=(
+            settings.ytmusicapi_retry_backoff_max_seconds
+        ),
+    )
 
     job_executor = executor_class(
         job_store=job_store,
@@ -200,6 +231,7 @@ def create_services(
         download_ugc=settings.download_ugc,
         subscription_service=subscription_service,
         catalog_service=catalog_service,
+        track_download_service=track_download_service,
         cache_path=settings.cache_path,
         job_timeout=settings.job_timeout_seconds,
         ytdlp_sleep_requests_seconds=settings.ytdlp_sleep_requests_seconds,

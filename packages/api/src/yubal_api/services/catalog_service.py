@@ -104,8 +104,9 @@ class CatalogService:
         ):
             return self.probe_existing(result.track.video_id, output_path)
         if result.status == DownloadStatus.FAILED:
-            return self._repository.record_failure(
-                result.track.video_id, self._sanitize_error(result.error)
+            return self.record_failure(
+                result.track.video_id,
+                result.error or "unknown download error",
             )
         return None
 
@@ -130,6 +131,26 @@ class CatalogService:
     def get(self, video_id: str) -> TrackRecord | None:
         """Return one canonical catalog record."""
         return self._repository.get_track(video_id)
+
+    def record_failure(self, video_id: str, error: str) -> TrackRecord:
+        """Persist a bounded display-safe failure without erasing prior file facts."""
+        return self._repository.record_failure(
+            video_id,
+            self._sanitize_error(error),
+        )
+
+    def restore_downloaded(self, video_id: str) -> TrackRecord:
+        """Restore the usable-file state after a cancelled replacement attempt."""
+        track = self._repository.get_track(video_id)
+        if track is None:
+            raise KeyError(video_id)
+        if track.output_path is None:
+            raise ValueError("cannot restore downloaded state without an output path")
+        return self._repository.update_download_result(
+            video_id,
+            status="downloaded",
+            last_error=None,
+        )
 
     def list_membership(self, subscription_id: UUID) -> TrackPage:
         """Return the complete ordered membership for service-level assertions."""

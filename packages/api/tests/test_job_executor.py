@@ -3,6 +3,7 @@
 import asyncio
 import time
 from typing import Any
+from unittest.mock import MagicMock
 from uuid import UUID
 
 import pytest
@@ -36,6 +37,8 @@ class FakeJobStore:
         subscription_id: UUID | None = None,
         no_cache: bool = False,
         mode: JobMode = JobMode.DOWNLOAD,
+        track_video_id: str | None = None,
+        replace_existing: bool = False,
     ) -> JobCreateResult | None:
         job = Job(
             id="test-job",
@@ -46,6 +49,8 @@ class FakeJobStore:
             subscription_id=subscription_id,
             no_cache=no_cache,
             mode=mode,
+            track_video_id=track_video_id,
+            replace_existing=replace_existing,
         )
         return JobCreateResult(job, should_start=True)
 
@@ -338,6 +343,155 @@ class TestCatalogJobCreation:
         assert forced.should_start is False
         assert repeated is not None and repeated.job.id == forced.job.id
         assert executor.started_job_ids == [active.job.id]
+
+
+class RecordingTrackDownloadService:
+    """Record direct-track execution without filesystem or network work."""
+
+    def __init__(self, *, error: Exception | None = None) -> None:
+        self.error = error
+        self.calls: list[tuple[str, bool]] = []
+
+    def download(self, video_id: str, cancel_token: Any) -> object:
+        del cancel_token
+        self.calls.append((video_id, False))
+        if self.error is not None:
+            raise self.error
+        return object()
+
+    def redownload(self, video_id: str, cancel_token: Any) -> object:
+        del cancel_token
+        self.calls.append((video_id, True))
+        if self.error is not None:
+            raise self.error
+        return object()
+
+
+@pytest.mark.enable_socket
+class TestTrackJobExecution:
+    """Individual track intent uses its own direct pipeline and durable lifecycle."""
+
+    def test_create_track_job_persists_exact_target_url_and_intent(
+        self, tmp_path: Any
+    ) -> None:
+        """Executor enqueue never accepts a browser path or loses replacement intent."""
+        store = FakeJobStore()
+        executor = RecordingStartExecutor(job_store=store, base_path=tmp_path)
+
+        created = executor.create_track_job(
+            subscription_id=UUID(int=601),
+            video_id="video_1",
+            replace_existing=True,
+        )
+
+        assert created is not None
+        assert created.job.url == "https://music.youtube.com/watch?v=video_1"
+        assert created.job.subscription_id == UUID(int=601)
+        assert created.job.track_video_id == "video_1"
+        assert created.job.replace_existing is True
+        assert created.job.mode is JobMode.DOWNLOAD
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("replace_existing", [False, True])
+    async def test_direct_track_dispatch_bypasses_subscription_sync_and_callbacks(
+        self,
+        tmp_path: Any,
+        monkeypatch: pytest.MonkeyPatch,
+        replace_existing: bool,
+    ) -> None:
+        """Track execution branches before SyncService and playlist metadata updates."""
+        store = FakeJobStore()
+        track_service = RecordingTrackDownloadService()
+        subscription_service = MagicMock()
+
+        class UnexpectedSyncService:
+            def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+                raise AssertionError("track job constructed SyncService")
+
+        monkeypatch.setattr(
+            "yubal_api.services.job_executor.SyncService", UnexpectedSyncService
+        )
+        executor = JobExecutor(
+            job_store=store,
+            base_path=tmp_path,
+            subscription_service=subscription_service,
+            catalog_service=MagicMock(),
+            track_download_service=track_service,
+        )
+
+        await executor._run_job(
+            "track-job",
+            "https://music.youtube.com/watch?v=video_1",
+            subscription_id=UUID(int=602),
+            track_video_id="video_1",
+            replace_existing=replace_existing,
+        )
+
+        assert track_service.calls == [("video_1", replace_existing)]
+        assert [status for _, status in store.transitions] == [
+            JobStatus.FETCHING_INFO,
+            JobStatus.DOWNLOADING,
+            JobStatus.COMPLETED,
+        ]
+        subscription_service.update.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_direct_track_failure_marks_job_failed_and_continues_queue(
+        self, tmp_path: Any
+    ) -> None:
+        """A failed song cannot strand the serial worker slot or next durable row."""
+        store = FakeJobStore()
+        next_job = Job(
+            id="next",
+            url="https://music.youtube.com/playlist?list=next",
+        )
+        store._pending.append(next_job)
+        track_service = RecordingTrackDownloadService(
+            error=RuntimeError("track failed")
+        )
+        executor = RecordingStartExecutor(
+            job_store=store,
+            base_path=tmp_path,
+            track_download_service=track_service,
+        )
+
+        await executor._run_job(
+            "track-job",
+            "https://music.youtube.com/watch?v=video_1",
+            track_video_id="video_1",
+        )
+
+        assert [status for _, status in store.transitions][-1] is JobStatus.FAILED
+        assert store.released == ["track-job"]
+        assert executor.started_job_ids == ["next"]
+
+    def test_recovered_track_job_retains_dispatch_arguments(
+        self,
+        clock: Any,
+        id_generator: Any,
+        job_repository: JobRepository,
+        make_job: Any,
+        tmp_path: Any,
+    ) -> None:
+        """Restart recovery hands the executor the same canonical replacement target."""
+        job_repository.create(
+            make_job(
+                id="recover-track",
+                url="https://music.youtube.com/watch?v=video_1",
+                track_video_id="video_1",
+                replace_existing=True,
+                status=JobStatus.DOWNLOADING,
+            )
+        )
+        store = make_durable_store(clock, id_generator, job_repository)
+        store.recover()
+        executor = RecordingStartExecutor(job_store=store, base_path=tmp_path)
+
+        resumed = executor.resume_pending_jobs()
+
+        assert resumed is not None
+        assert resumed.track_video_id == "video_1"
+        assert resumed.replace_existing is True
 
 
 @pytest.mark.enable_socket

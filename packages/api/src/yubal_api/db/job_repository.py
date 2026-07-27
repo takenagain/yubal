@@ -57,10 +57,41 @@ class JobRepository:
         """
         terminal_statuses = [status.value for status in TERMINAL]
         with Session(self._engine) as session, session.begin():
-            if job.subscription_id is not None:
+            if job.track_video_id is not None:
+                track_records = session.exec(
+                    select(JobRecord)
+                    .where(JobRecord.track_video_id == job.track_video_id)
+                    .where(col(JobRecord.status).not_in(terminal_statuses))
+                    .order_by(col(JobRecord.fifo_sequence))
+                ).all()
+                if job.replace_existing:
+                    replacement = next(
+                        (record for record in track_records if record.replace_existing),
+                        None,
+                    )
+                    if replacement is not None:
+                        return replacement.to_domain(), False, []
+
+                    promotable = next(
+                        (
+                            record
+                            for record in track_records
+                            if record.status == JobStatus.PENDING.value
+                            and record.id != protected_job_id
+                        ),
+                        None,
+                    )
+                    if promotable is not None:
+                        promotable.replace_existing = True
+                        return promotable.to_domain(), False, []
+                elif track_records:
+                    return track_records[0].to_domain(), False, []
+
+            elif job.subscription_id is not None:
                 existing_records = session.exec(
                     select(JobRecord)
                     .where(JobRecord.subscription_id == job.subscription_id)
+                    .where(col(JobRecord.track_video_id).is_(None))
                     .where(col(JobRecord.status).not_in(terminal_statuses))
                     .order_by(col(JobRecord.fifo_sequence))
                 ).all()
@@ -220,6 +251,7 @@ class JobRepository:
             record = session.exec(
                 select(JobRecord)
                 .where(JobRecord.subscription_id == subscription_id)
+                .where(col(JobRecord.track_video_id).is_(None))
                 .where(col(JobRecord.status).not_in(terminal_statuses))
                 .order_by(col(JobRecord.fifo_sequence))
             ).first()

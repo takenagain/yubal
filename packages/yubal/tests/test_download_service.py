@@ -2,7 +2,7 @@
 
 import logging
 from collections.abc import Iterator
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -325,6 +325,25 @@ class TestDownloadService:
         # Download should still succeed despite tagging error
         assert result.status == DownloadStatus.SUCCESS
         assert result.output_path is not None
+
+    def test_strict_postprocessing_propagates_tagging_failure(
+        self,
+        sample_track: TrackMetadata,
+        download_config: DownloadConfig,
+    ) -> None:
+        """Replacement staging cannot report success when metadata tags were lost."""
+        strict_config = replace(download_config, strict_postprocessing=True)
+        service = DownloadService(strict_config, MockDownloader())
+
+        with (
+            patch.object(
+                service._tagger,
+                "apply_metadata_tags",
+                side_effect=RuntimeError("Tagging failed"),
+            ),
+            pytest.raises(RuntimeError, match="Tagging failed"),
+        ):
+            service.download_track(sample_track)
 
     def test_skipped_files_not_tagged(
         self,

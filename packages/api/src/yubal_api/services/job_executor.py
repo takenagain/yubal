@@ -40,6 +40,14 @@ class CatalogEventSink(Protocol):
     def record_result(self, result: DownloadResult) -> object: ...
 
 
+class DirectTrackService(Protocol):
+    """The narrow individual-track execution surface required by the queue."""
+
+    def download(self, video_id: str, cancel_token: CancelToken) -> object: ...
+
+    def redownload(self, video_id: str, cancel_token: CancelToken) -> object: ...
+
+
 class JobExecutor:
     """Orchestrates job execution lifecycle.
 
@@ -74,6 +82,7 @@ class JobExecutor:
         download_ugc: bool = False,
         subscription_service: SubscriptionService | None = None,
         catalog_service: CatalogEventSink | None = None,
+        track_download_service: DirectTrackService | None = None,
         cache_path: Path | None = None,
         job_timeout: float = 1800,
         ytdlp_sleep_requests_seconds: float = 0.0,
@@ -120,6 +129,7 @@ class JobExecutor:
         self._download_ugc = download_ugc
         self._subscription_service = subscription_service
         self._catalog_service = catalog_service
+        self._track_download_service = track_download_service
         self._cache_path = cache_path
         self._job_timeout = job_timeout
         self._ytdlp_sleep_requests_seconds = ytdlp_sleep_requests_seconds
@@ -154,6 +164,8 @@ class JobExecutor:
         subscription_id: UUID | None = None,
         no_cache: bool = False,
         mode: JobMode = JobMode.DOWNLOAD,
+        track_video_id: str | None = None,
+        replace_existing: bool = False,
     ) -> JobCreateResult | None:
         """Create a new job and start it if ready.
 
@@ -179,6 +191,8 @@ class JobExecutor:
             subscription_id,
             no_cache,
             mode,
+            track_video_id,
+            replace_existing,
         )
         if result is None:
             return None
@@ -187,6 +201,23 @@ class JobExecutor:
             self.start_job(result.job)
 
         return result
+
+    def create_track_job(
+        self,
+        *,
+        subscription_id: UUID,
+        video_id: str,
+        replace_existing: bool,
+    ) -> JobCreateResult | None:
+        """Enqueue one canonical track download or stronger atomic replacement."""
+        return self.create_and_start_job(
+            f"https://music.youtube.com/watch?v={video_id}",
+            source=JobSource.MANUAL,
+            subscription_id=subscription_id,
+            mode=JobMode.DOWNLOAD,
+            track_video_id=video_id,
+            replace_existing=replace_existing,
+        )
 
     def create_catalog_job(self, subscription: Subscription) -> JobCreateResult | None:
         """Enqueue one metadata-only refresh using the subscription's saved intent."""
@@ -221,6 +252,8 @@ class JobExecutor:
                 job.subscription_id,
                 job.no_cache,
                 job.mode,
+                job.track_video_id,
+                job.replace_existing,
             ),
             name=f"job-{job.id[:8]}",  # Helpful for debugging
         )
@@ -319,6 +352,8 @@ class JobExecutor:
         subscription_id: UUID | None = None,
         no_cache: bool = False,
         mode: JobMode = JobMode.DOWNLOAD,
+        track_video_id: str | None = None,
+        replace_existing: bool = False,
     ) -> None:
         """Background task that runs the sync operation."""
         cancel_token = CancelToken()
@@ -336,6 +371,25 @@ class JobExecutor:
                     JobStatus.FETCHING_INFO,
                     started_at=datetime.now(UTC),
                 )
+
+                if track_video_id is not None:
+                    track_service = self._track_download_service
+                    if track_service is None:
+                        raise RuntimeError("individual-track service is not configured")
+                    self._job_store.transition(job_id, JobStatus.DOWNLOADING)
+                    operation = (
+                        track_service.redownload
+                        if replace_existing
+                        else track_service.download
+                    )
+                    await asyncio.to_thread(operation, track_video_id, cancel_token)
+                    if not cancel_token.is_cancelled:
+                        self._job_store.transition(
+                            job_id,
+                            JobStatus.COMPLETED,
+                            progress=PROGRESS_COMPLETE,
+                        )
+                    return
 
                 # Create progress callback that updates job store
                 loop = asyncio.get_running_loop()

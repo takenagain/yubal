@@ -57,6 +57,8 @@ class DownloadConfig:
         max_retries: Number of retries for transient download failures.
         retry_backoff_base_seconds: Initial transient-error retry delay.
         retry_backoff_max_seconds: Maximum transient-error retry delay.
+        strict_postprocessing: Propagate tagging and enabled normalization failures.
+            Reserved for safe staging/replacement; normal downloads remain best effort.
     """
 
     base_path: Path
@@ -73,6 +75,7 @@ class DownloadConfig:
     max_retries: int = 3
     retry_backoff_base_seconds: float = 1.0
     retry_backoff_max_seconds: float = 30.0
+    strict_postprocessing: bool = False
 
 
 @dataclass(frozen=True)

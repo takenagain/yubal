@@ -715,6 +715,8 @@ class PlaylistDownloadService:
                 message="ReplayGain applied",
             )
         else:
+            if self._config.download.strict_postprocessing:
+                raise RuntimeError("ReplayGain failed during strict postprocessing")
             # Non-fatal: warn but continue
             yield PlaylistProgress(
                 phase="normalizing",

@@ -987,3 +987,68 @@ class TestPlaylistResume:
             list(resumed_service.download_playlist(self.url))
         resumed_extractor.extract.assert_not_called()
         assert resumed_service.get_result() is None
+
+
+class TestStrictPostprocessing:
+    """Replacement staging promotes optional media processing to hard failures."""
+
+    def test_strict_replaygain_failure_prevents_pipeline_completion(
+        self,
+        single_track_metadata: TrackMetadata,
+        single_track_playlist_info: PlaylistInfo,
+        tmp_path: Path,
+    ) -> None:
+        """Enabled ReplayGain must succeed before staged audio can be committed."""
+        output = tmp_path / "Song.opus"
+        output.write_bytes(b"audio")
+        extractor = MagicMock(
+            extract=MagicMock(
+                return_value=iter(
+                    [
+                        ExtractProgress(
+                            current=1,
+                            total=1,
+                            playlist_total=1,
+                            skipped_by_reason={},
+                            track=single_track_metadata,
+                            playlist_info=single_track_playlist_info,
+                        )
+                    ]
+                )
+            )
+        )
+        result = DownloadResult(
+            track=single_track_metadata,
+            status=DownloadStatus.SUCCESS,
+            output_path=output,
+        )
+        downloader = MagicMock(
+            download_tracks=MagicMock(
+                return_value=iter([DownloadProgress(current=1, total=1, result=result)])
+            )
+        )
+        replaygain = MagicMock()
+        replaygain.apply_replaygain.return_value = False
+        service = PlaylistDownloadService(
+            config=PlaylistDownloadConfig(
+                download=DownloadConfig(
+                    base_path=tmp_path,
+                    strict_postprocessing=True,
+                ),
+                generate_m3u=False,
+                save_cover=False,
+                apply_replaygain=True,
+            ),
+            extractor=extractor,
+            downloader=downloader,
+            composer=MagicMock(compose=MagicMock(return_value=ArtifactPaths())),
+            replaygain=replaygain,
+        )
+
+        with pytest.raises(RuntimeError, match="ReplayGain"):
+            list(
+                service.download_playlist(
+                    "https://music.youtube.com/watch?v=Vgpv5PtWsn4"
+                )
+            )
+        assert service.get_result() is None

@@ -68,6 +68,8 @@ class JobStore:
         subscription_id: UUID | None = None,
         no_cache: bool = False,
         mode: JobMode = JobMode.DOWNLOAD,
+        track_video_id: str | None = None,
+        replace_existing: bool = False,
     ) -> JobCreateResult | None:
         """Durably append a job, or return an existing subscription job.
 
@@ -85,6 +87,8 @@ class JobStore:
                 subscription_id=subscription_id,
                 source=source,
                 mode=mode,
+                track_video_id=track_video_id,
+                replace_existing=replace_existing,
             )
             persisted = self._persist(
                 "create job",
@@ -100,7 +104,9 @@ class JobStore:
             if not created:
                 current = self._jobs.get(job.id)
                 intent_changed = current is not None and (
-                    current.mode is not job.mode or current.no_cache != job.no_cache
+                    current.mode is not job.mode
+                    or current.no_cache != job.no_cache
+                    or current.replace_existing != job.replace_existing
                 )
                 if current is not None:
                     self._copy_persisted_state(current, job)

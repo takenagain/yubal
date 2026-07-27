@@ -663,6 +663,8 @@ class DownloadService:
             self._tagger.apply_metadata_tags(path, track, cover)
         except Exception as e:
             logger.exception("Failed to tag %s: %s", path, e)
+            if self._config.strict_postprocessing:
+                raise
 
     # ============================================================================
     # LYRICS FETCHING - Fetch and save synced lyrics from lrclib.net

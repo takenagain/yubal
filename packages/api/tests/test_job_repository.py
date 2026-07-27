@@ -502,6 +502,9 @@ def test_migration_creates_durable_allocator_and_server_default(
     mode_migration = import_module(
         "yubal_api.migrations.versions.f4a8b1c9d2e3_add_job_mode"
     )
+    track_job_migration = import_module(
+        "yubal_api.migrations.versions.a8d6c4e2f1b0_add_track_job_intent"
+    )
 
     with engine.begin() as connection:
         connection.execute(
@@ -544,7 +547,11 @@ def test_migration_creates_durable_allocator_and_server_default(
         replace_existing = connection.execute(
             text("SELECT replace_existing FROM jobs WHERE id = 'direct-migration'")
         ).scalar_one()
-        for current_migration in (catalog_migration, mode_migration):
+        for current_migration in (
+            catalog_migration,
+            mode_migration,
+            track_job_migration,
+        ):
             monkeypatch.setattr(
                 current_migration,
                 "op",

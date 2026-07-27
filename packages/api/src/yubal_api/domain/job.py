@@ -3,7 +3,7 @@
 from datetime import UTC, datetime
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from yubal import AudioCodec, ContentKind, PhaseStats
 
 from yubal_api.domain.enums import JobMode, JobSource, JobStatus
@@ -34,6 +34,8 @@ class Job(BaseModel):
     audio_format: AudioCodec = AudioCodec.OPUS
     max_items: int | None = None
     no_cache: bool = False
+    track_video_id: str | None = None
+    replace_existing: bool = False
     subscription_id: UUID | None = None
     source: JobSource = JobSource.MANUAL
     mode: JobMode = JobMode.DOWNLOAD
@@ -44,3 +46,26 @@ class Job(BaseModel):
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     started_at: datetime | None = None
     completed_at: datetime | None = None
+
+    @field_validator("track_video_id")
+    @classmethod
+    def validate_track_video_id(cls, value: str | None) -> str | None:
+        """Keep persisted source identity safe to embed in a YouTube watch URL."""
+        if value is None:
+            return None
+        if not value or any(
+            character not in "abcdefghijklmnopqrstuvwxyz"
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
+            for character in value
+        ):
+            raise ValueError("track_video_id must be a non-empty URL-safe video ID")
+        return value
+
+    @model_validator(mode="after")
+    def validate_track_intent(self) -> "Job":
+        """Reject combinations that cannot be dispatched safely."""
+        if self.replace_existing and self.track_video_id is None:
+            raise ValueError("replace_existing requires track_video_id")
+        if self.track_video_id is not None and self.mode is JobMode.CATALOG:
+            raise ValueError("mode CATALOG cannot be used with track_video_id")
+        return self

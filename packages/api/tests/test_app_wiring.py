@@ -115,3 +115,66 @@ def test_create_services_injects_catalog_service_into_executor(
     assert captured["catalog_repository"] is track_repository
     assert captured["catalog_service"] is catalog_service
     get_settings.cache_clear()
+
+
+@pytest.mark.enable_socket
+def test_create_services_wires_track_pipeline_with_existing_polite_settings(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Direct-track jobs inherit the same library, cookies, pacing, and retries."""
+    monkeypatch.setenv("YUBAL_ROOT", str(tmp_path))
+    monkeypatch.setenv("YUBAL_CONFIG", str(tmp_path / "config"))
+    monkeypatch.setenv("YUBAL_DATA", str(tmp_path / "music"))
+    monkeypatch.setenv("YUBAL_TEMP", str(tmp_path / "temp"))
+    monkeypatch.setenv("YUBAL_AUDIO_FORMAT", "mp3")
+    monkeypatch.setenv("YUBAL_YTDLP_SLEEP_REQUESTS_SECONDS", "1.5")
+    monkeypatch.setenv("YUBAL_YTDLP_SLEEP_INTERVAL_SECONDS", "2.5")
+    monkeypatch.setenv("YUBAL_YTDLP_MAX_SLEEP_INTERVAL_SECONDS", "6")
+    monkeypatch.setenv("YUBAL_YTDLP_MAX_RETRIES", "7")
+    monkeypatch.setenv("YUBAL_YTDLP_RETRY_BACKOFF_BASE_SECONDS", "3")
+    monkeypatch.setenv("YUBAL_YTDLP_RETRY_BACKOFF_MAX_SECONDS", "45")
+    monkeypatch.setenv("YUBAL_YTMUSICAPI_SLEEP_MIN_SECONDS", "2.5")
+    monkeypatch.setenv("YUBAL_YTMUSICAPI_SLEEP_MAX_SECONDS", "6")
+    monkeypatch.setenv("YUBAL_YTMUSICAPI_REQUEST_TIMEOUT_SECONDS", "20")
+    monkeypatch.setenv("YUBAL_YTMUSICAPI_MAX_RETRIES", "8")
+    monkeypatch.setenv("YUBAL_YTMUSICAPI_RETRY_BACKOFF_BASE_SECONDS", "4")
+    monkeypatch.setenv("YUBAL_YTMUSICAPI_RETRY_BACKOFF_MAX_SECONDS", "60")
+    from yubal import AudioCodec
+    from yubal_api.settings import get_settings
+
+    get_settings.cache_clear()
+    from yubal_api.api import app as app_module
+    from yubal_api.services.track_download_service import (
+        TrackDownloadService,
+        YubalTrackPipeline,
+    )
+
+    captured: dict[str, object] = {}
+
+    class CaptureExecutor(app_module.JobExecutor):
+        def __init__(self, **kwargs: Any) -> None:
+            captured.update(kwargs)
+
+    app_module.create_services(
+        MagicMock(), MagicMock(), MagicMock(), executor_class=CaptureExecutor
+    )
+
+    service = cast(TrackDownloadService, captured["track_download_service"])
+    pipeline = cast(YubalTrackPipeline, service.pipeline)
+    settings = get_settings()
+    assert service.base_path == settings.data
+    assert service.audio_format is AudioCodec.MP3
+    assert pipeline.cookies_path == settings.cookies_file
+    assert pipeline.ytdlp_sleep_requests_seconds == 1.5
+    assert pipeline.ytdlp_sleep_interval_seconds == 2.5
+    assert pipeline.ytdlp_max_sleep_interval_seconds == 6.0
+    assert pipeline.ytdlp_max_retries == 7
+    assert pipeline.ytdlp_retry_backoff_base_seconds == 3.0
+    assert pipeline.ytdlp_retry_backoff_max_seconds == 45.0
+    assert pipeline.ytmusicapi_sleep_min_seconds == 2.5
+    assert pipeline.ytmusicapi_sleep_max_seconds == 6.0
+    assert pipeline.ytmusicapi_request_timeout_seconds == 20.0
+    assert pipeline.ytmusicapi_max_retries == 8
+    assert pipeline.ytmusicapi_retry_backoff_base_seconds == 4.0
+    assert pipeline.ytmusicapi_retry_backoff_max_seconds == 60.0
+    get_settings.cache_clear()

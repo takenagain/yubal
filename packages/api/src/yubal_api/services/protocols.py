@@ -67,6 +67,8 @@ class JobExecutionStore(Protocol):
         subscription_id: UUID | None = None,
         no_cache: bool = False,
         mode: JobMode = JobMode.DOWNLOAD,
+        track_video_id: str | None = None,
+        replace_existing: bool = False,
     ) -> JobCreateResult | None:
         """Create a new job.
 
