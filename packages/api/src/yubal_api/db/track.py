@@ -3,7 +3,17 @@
 from datetime import UTC, datetime
 from uuid import UUID
 
+from sqlalchemy import CheckConstraint
 from sqlmodel import Field, SQLModel
+
+CATALOG_DOWNLOAD_STATUSES = (
+    "unknown",
+    "missing",
+    "queued",
+    "downloaded",
+    "failed",
+    "replacing",
+)
 
 
 def utc_now() -> datetime:
@@ -15,6 +25,13 @@ class TrackRecord(SQLModel, table=True):
     """Canonical metadata and local-download facts for one source video."""
 
     __tablename__ = "tracks"
+    __table_args__ = (
+        CheckConstraint(
+            "download_status IN "
+            "('unknown', 'missing', 'queued', 'downloaded', 'failed', 'replacing')",
+            name="ck_tracks_download_status",
+        ),
+    )
 
     video_id: str = Field(primary_key=True)
     title: str

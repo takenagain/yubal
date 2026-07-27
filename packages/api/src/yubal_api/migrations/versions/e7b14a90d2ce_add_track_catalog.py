@@ -40,6 +40,11 @@ def upgrade() -> None:
         sa.Column("measured_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("downloaded_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
+        sa.CheckConstraint(
+            "download_status IN "
+            "('unknown', 'missing', 'queued', 'downloaded', 'failed', 'replacing')",
+            name="ck_tracks_download_status",
+        ),
         sa.PrimaryKeyConstraint("video_id"),
     )
     op.create_index("ix_tracks_download_status", "tracks", ["download_status"])

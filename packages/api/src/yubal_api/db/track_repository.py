@@ -3,13 +3,27 @@
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from pathlib import PurePosixPath, PureWindowsPath
+from typing import Any
 from uuid import UUID
 
-from sqlalchemy import Engine, Select
+from sqlalchemy import Engine
 from sqlmodel import Session, col, func, select
 
 from yubal_api.db.subscription import Subscription
-from yubal_api.db.track import SubscriptionTrackRecord, TrackRecord, utc_now
+from yubal_api.db.track import (
+    CATALOG_DOWNLOAD_STATUSES,
+    SubscriptionTrackRecord,
+    TrackRecord,
+    utc_now,
+)
+
+
+class _Unset:
+    """Private marker that distinguishes an omitted result field from ``None``."""
+
+
+_UNSET = _Unset()
 
 
 def _as_utc(value: datetime | None) -> datetime | None:
@@ -23,7 +37,11 @@ def _as_utc(value: datetime | None) -> datetime | None:
 
 @dataclass(frozen=True)
 class CatalogTrack:
-    """Metadata observed while extracting one ordered playlist entry."""
+    """Metadata observed while extracting one ordered playlist entry.
+
+    ``download_status`` is one of: unknown, missing, queued, downloaded, failed,
+    or replacing.  ``output_path`` is a lexical library-relative path when set.
+    """
 
     video_id: str
     position: int
@@ -125,7 +143,7 @@ class TrackRepository:
             session.flush()
             existing = session.exec(
                 select(SubscriptionTrackRecord).where(
-                    SubscriptionTrackRecord.subscription_id == subscription_id
+                    col(SubscriptionTrackRecord.subscription_id) == subscription_id
                 )
             ).all()
             for membership in existing:
@@ -142,6 +160,7 @@ class TrackRepository:
 
     def upsert_track(self, track: CatalogTrack) -> TrackRecord:
         """Create or refresh extraction metadata without erasing download facts."""
+        self._validate_catalog_track(track)
         with Session(self._engine) as session, session.begin():
             record = self._upsert_track(session, track)
             session.flush()
@@ -152,29 +171,40 @@ class TrackRepository:
         video_id: str,
         *,
         status: str,
-        output_path: str | None = None,
-        last_error: str | None = None,
-        codec: str | None = None,
-        bitrate_kbps: float | None = None,
-        sample_rate_hz: int | None = None,
-        channels: int | None = None,
-        measured_at: datetime | None = None,
-        downloaded_at: datetime | None = None,
+        output_path: str | None | _Unset = _UNSET,
+        last_error: str | None | _Unset = _UNSET,
+        codec: str | None | _Unset = _UNSET,
+        bitrate_kbps: float | None | _Unset = _UNSET,
+        sample_rate_hz: int | None | _Unset = _UNSET,
+        channels: int | None | _Unset = _UNSET,
+        measured_at: datetime | None | _Unset = _UNSET,
+        downloaded_at: datetime | None | _Unset = _UNSET,
     ) -> TrackRecord:
         """Persist the observed result of one track download or audio probe."""
+        self._validate_download_status(status)
+        if not isinstance(output_path, _Unset):
+            self._validate_library_relative_path(output_path)
         with Session(self._engine) as session, session.begin():
             record = session.get(TrackRecord, video_id)
             if record is None:
                 raise KeyError(video_id)
             record.download_status = status
-            record.output_path = output_path
-            record.last_error = last_error
-            record.codec = codec
-            record.bitrate_kbps = bitrate_kbps
-            record.sample_rate_hz = sample_rate_hz
-            record.channels = channels
-            record.measured_at = _as_utc(measured_at)
-            record.downloaded_at = _as_utc(downloaded_at)
+            if not isinstance(output_path, _Unset):
+                record.output_path = output_path
+            if not isinstance(last_error, _Unset):
+                record.last_error = last_error
+            if not isinstance(codec, _Unset):
+                record.codec = codec
+            if not isinstance(bitrate_kbps, _Unset):
+                record.bitrate_kbps = bitrate_kbps
+            if not isinstance(sample_rate_hz, _Unset):
+                record.sample_rate_hz = sample_rate_hz
+            if not isinstance(channels, _Unset):
+                record.channels = channels
+            if not isinstance(measured_at, _Unset):
+                record.measured_at = _as_utc(measured_at)
+            if not isinstance(downloaded_at, _Unset):
+                record.downloaded_at = _as_utc(downloaded_at)
             record.updated_at = utc_now()
             session.flush()
             return self._detached_track(record)
@@ -194,10 +224,10 @@ class TrackRepository:
                 select(SubscriptionTrackRecord, TrackRecord)
                 .join(
                     TrackRecord,
-                    SubscriptionTrackRecord.video_id == TrackRecord.video_id,
+                    col(SubscriptionTrackRecord.video_id) == col(TrackRecord.video_id),
                 )
-                .where(SubscriptionTrackRecord.subscription_id == subscription_id)
-                .where(SubscriptionTrackRecord.video_id == video_id)
+                .where(col(SubscriptionTrackRecord.subscription_id) == subscription_id)
+                .where(col(SubscriptionTrackRecord.video_id) == video_id)
             ).first()
             return self._joined_track(*result) if result is not None else None
 
@@ -232,8 +262,8 @@ class TrackRepository:
         if subscription_id is not None:
             statement = statement.join(
                 SubscriptionTrackRecord,
-                SubscriptionTrackRecord.video_id == TrackRecord.video_id,
-            ).where(SubscriptionTrackRecord.subscription_id == subscription_id)
+                col(SubscriptionTrackRecord.video_id) == col(TrackRecord.video_id),
+            ).where(col(SubscriptionTrackRecord.subscription_id) == subscription_id)
         with Session(self._engine) as session:
             records = session.exec(statement).all()
         statuses = [record.download_status for record in records]
@@ -266,6 +296,7 @@ class TrackRepository:
             video_id,
             status="downloaded",
             output_path=output_path,
+            last_error=None,
             codec=codec,
             bitrate_kbps=bitrate_kbps,
             sample_rate_hz=sample_rate_hz,
@@ -291,6 +322,37 @@ class TrackRepository:
         positions = [track.position for track in tracks]
         if len(positions) != len(set(positions)):
             raise ValueError("duplicate position in subscription membership")
+        for track in tracks:
+            TrackRepository._validate_catalog_track(track)
+
+    @staticmethod
+    def _validate_catalog_track(track: CatalogTrack) -> None:
+        TrackRepository._validate_download_status(track.download_status)
+        TrackRepository._validate_library_relative_path(track.output_path)
+
+    @staticmethod
+    def _validate_download_status(status: str) -> None:
+        if status not in CATALOG_DOWNLOAD_STATUSES:
+            allowed = ", ".join(CATALOG_DOWNLOAD_STATUSES)
+            raise ValueError(
+                f"invalid download_status {status!r}; expected one of: {allowed}"
+            )
+
+    @staticmethod
+    def _validate_library_relative_path(value: str | None) -> None:
+        if value is None:
+            return
+        posix_path = PurePosixPath(value)
+        windows_path = PureWindowsPath(value)
+        components = (*posix_path.parts, *windows_path.parts)
+        if (
+            value in {"", "."}
+            or posix_path.is_absolute()
+            or windows_path.is_absolute()
+            or bool(windows_path.root)
+            or any(component in {".", ".."} for component in components)
+        ):
+            raise ValueError("output_path must be a non-empty library-relative path")
 
     @staticmethod
     def _normalize_track(record: TrackRecord) -> TrackRecord:
@@ -333,16 +395,14 @@ class TrackRepository:
         )
 
     @staticmethod
-    def _filtered_statement(
-        subscription_id: UUID, query: TrackQuery
-    ) -> Select[tuple[SubscriptionTrackRecord, TrackRecord]]:
+    def _filtered_statement(subscription_id: UUID, query: TrackQuery) -> Any:
         statement = (
             select(SubscriptionTrackRecord, TrackRecord)
             .join(
                 TrackRecord,
-                SubscriptionTrackRecord.video_id == TrackRecord.video_id,
+                col(SubscriptionTrackRecord.video_id) == col(TrackRecord.video_id),
             )
-            .where(SubscriptionTrackRecord.subscription_id == subscription_id)
+            .where(col(SubscriptionTrackRecord.subscription_id) == subscription_id)
         )
         if query.q:
             pattern = f"%{query.q.lower()}%"
@@ -352,9 +412,13 @@ class TrackRepository:
                 | func.lower(func.coalesce(TrackRecord.album, "")).like(pattern)
             )
         if query.status is not None:
-            statement = statement.where(TrackRecord.download_status == query.status)
+            statement = statement.where(
+                col(TrackRecord.download_status) == query.status
+            )
         if query.quality_below is not None:
-            statement = statement.where(TrackRecord.bitrate_kbps < query.quality_below)
+            statement = statement.where(
+                col(TrackRecord.bitrate_kbps) < query.quality_below
+            )
         return statement
 
     @staticmethod
