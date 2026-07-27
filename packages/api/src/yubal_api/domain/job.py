@@ -6,7 +6,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field
 from yubal import AudioCodec, ContentKind, PhaseStats
 
-from yubal_api.domain.enums import JobSource, JobStatus
+from yubal_api.domain.enums import JobMode, JobSource, JobStatus
 
 
 class ContentInfo(BaseModel):
@@ -36,6 +36,7 @@ class Job(BaseModel):
     no_cache: bool = False
     subscription_id: UUID | None = None
     source: JobSource = JobSource.MANUAL
+    mode: JobMode = JobMode.DOWNLOAD
     status: JobStatus = JobStatus.PENDING
     progress: float = 0.0
     content_info: ContentInfo | None = None

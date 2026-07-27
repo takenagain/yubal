@@ -70,6 +70,7 @@ async def test_lifespan_builds_job_repository_from_the_shared_engine(
     )
     services.job_store.recover.assert_called_once_with()
     services.job_executor.resume_pending_jobs.assert_called_once_with()
+    services.job_store.create.assert_not_called()
 
 
 @pytest.mark.enable_socket

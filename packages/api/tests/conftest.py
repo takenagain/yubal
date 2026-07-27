@@ -22,7 +22,7 @@ from sqlmodel import SQLModel, create_engine
 from yubal import PhaseStats
 from yubal_api.db.job_repository import JobRepository
 from yubal_api.db.subscription_repository import SubscriptionRepository
-from yubal_api.domain.enums import JobSource, JobStatus
+from yubal_api.domain.enums import JobMode, JobSource, JobStatus
 from yubal_api.domain.job import ContentInfo, Job
 from yubal_api.services.job_executor import (
     DEFAULT_DRAIN_TIMEOUT_SECONDS,
@@ -223,6 +223,7 @@ def make_job() -> Callable[..., Job]:
         no_cache: bool = False,
         subscription_id: UUID | None = None,
         source: JobSource = JobSource.MANUAL,
+        mode: JobMode = JobMode.DOWNLOAD,
         status: JobStatus = JobStatus.PENDING,
         progress: float = 0.0,
         content_info: ContentInfo | None = None,
@@ -235,6 +236,7 @@ def make_job() -> Callable[..., Job]:
             no_cache=no_cache,
             subscription_id=subscription_id,
             source=source,
+            mode=mode,
             status=status,
             progress=progress,
             content_info=content_info,

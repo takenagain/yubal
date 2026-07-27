@@ -3,11 +3,11 @@
 from datetime import UTC, datetime
 from uuid import UUID
 
-from sqlalchemy import Boolean, Column, Integer, false
+from sqlalchemy import Boolean, Column, Integer, String, false
 from sqlmodel import Field, SQLModel
 from yubal import AudioCodec, PhaseStats
 
-from yubal_api.domain.enums import JobSource, JobStatus
+from yubal_api.domain.enums import JobMode, JobSource, JobStatus
 from yubal_api.domain.job import ContentInfo, Job
 
 
@@ -38,6 +38,14 @@ class JobRecord(SQLModel, table=True):
     )
     subscription_id: UUID | None = Field(default=None, foreign_key="subscriptions.id")
     source: str
+    mode: str = Field(
+        default=JobMode.DOWNLOAD.value,
+        sa_column=Column(
+            String,
+            nullable=False,
+            server_default=JobMode.DOWNLOAD.value,
+        ),
+    )
     status: str
     progress: float = 0.0
     content_info_json: str | None = None
@@ -59,6 +67,7 @@ class JobRecord(SQLModel, table=True):
             replace_existing=getattr(job, "replace_existing", False),
             subscription_id=job.subscription_id,
             source=job.source.value,
+            mode=job.mode.value,
             status=job.status.value,
             progress=job.progress,
             content_info_json=(
@@ -86,6 +95,7 @@ class JobRecord(SQLModel, table=True):
             no_cache=self.no_cache,
             subscription_id=self.subscription_id,
             source=JobSource(self.source),
+            mode=JobMode(self.mode),
             status=JobStatus(self.status),
             progress=self.progress,
             content_info=(
@@ -112,6 +122,7 @@ class JobRecord(SQLModel, table=True):
         self.replace_existing = getattr(job, "replace_existing", False)
         self.subscription_id = job.subscription_id
         self.source = job.source.value
+        self.mode = job.mode.value
         self.status = job.status.value
         self.progress = job.progress
         self.content_info_json = (

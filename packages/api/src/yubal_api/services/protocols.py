@@ -8,7 +8,7 @@ from uuid import UUID
 from yubal import AudioCodec, PhaseStats
 
 from yubal_api.db.subscription import Subscription, SubscriptionFields, SubscriptionType
-from yubal_api.domain.enums import JobSource, JobStatus
+from yubal_api.domain.enums import JobMode, JobSource, JobStatus
 from yubal_api.domain.job import ContentInfo, Job
 
 
@@ -66,6 +66,7 @@ class JobExecutionStore(Protocol):
         source: JobSource = JobSource.MANUAL,
         subscription_id: UUID | None = None,
         no_cache: bool = False,
+        mode: JobMode = JobMode.DOWNLOAD,
     ) -> JobCreateResult | None:
         """Create a new job.
 

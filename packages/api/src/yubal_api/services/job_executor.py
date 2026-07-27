@@ -17,7 +17,8 @@ from yubal import (
     cleanup_part_files,
 )
 
-from yubal_api.domain.enums import JobSource, JobStatus, ProgressStep
+from yubal_api.db.subscription import Subscription
+from yubal_api.domain.enums import JobMode, JobSource, JobStatus, ProgressStep
 from yubal_api.domain.job import ContentInfo, Job
 from yubal_api.services.protocols import JobCreateResult, JobExecutionStore
 from yubal_api.services.subscription_service import SubscriptionService
@@ -152,6 +153,7 @@ class JobExecutor:
         source: JobSource = JobSource.MANUAL,
         subscription_id: UUID | None = None,
         no_cache: bool = False,
+        mode: JobMode = JobMode.DOWNLOAD,
     ) -> JobCreateResult | None:
         """Create a new job and start it if ready.
 
@@ -176,6 +178,7 @@ class JobExecutor:
             source,
             subscription_id,
             no_cache,
+            mode,
         )
         if result is None:
             return None
@@ -184,6 +187,16 @@ class JobExecutor:
             self.start_job(result.job)
 
         return result
+
+    def create_catalog_job(self, subscription: Subscription) -> JobCreateResult | None:
+        """Enqueue one metadata-only refresh using the subscription's saved intent."""
+        return self.create_and_start_job(
+            subscription.url,
+            max_items=subscription.max_items,
+            source=JobSource.MANUAL,
+            subscription_id=subscription.id,
+            mode=JobMode.CATALOG,
+        )
 
     def start_job(self, job: Job) -> None:
         """Start a job as a background task.
@@ -207,6 +220,7 @@ class JobExecutor:
                 job.max_items,
                 job.subscription_id,
                 job.no_cache,
+                job.mode,
             ),
             name=f"job-{job.id[:8]}",  # Helpful for debugging
         )
@@ -304,6 +318,7 @@ class JobExecutor:
         max_items: int | None = None,
         subscription_id: UUID | None = None,
         no_cache: bool = False,
+        mode: JobMode = JobMode.DOWNLOAD,
     ) -> None:
         """Background task that runs the sync operation."""
         cancel_token = CancelToken()
@@ -392,25 +407,20 @@ class JobExecutor:
                     self._ytmusicapi_retry_backoff_base_seconds,
                     self._ytmusicapi_retry_backoff_max_seconds,
                 )
-                if callbacks is None:
-                    result = await asyncio.to_thread(
-                        sync_service.run,
-                        url,
-                        on_progress,
-                        cancel_token,
-                        max_items,
-                        no_cache,
-                    )
-                else:
-                    result = await asyncio.to_thread(
-                        sync_service.run,
-                        url,
-                        on_progress,
-                        cancel_token,
-                        max_items,
-                        no_cache,
-                        callbacks=callbacks,
-                    )
+                run_kwargs: dict[str, Any] = {}
+                if callbacks is not None:
+                    run_kwargs["callbacks"] = callbacks
+                if mode is JobMode.CATALOG:
+                    run_kwargs["metadata_only"] = True
+                result = await asyncio.to_thread(
+                    sync_service.run,
+                    url,
+                    on_progress,
+                    cancel_token,
+                    max_items,
+                    no_cache,
+                    **run_kwargs,
+                )
 
                 # Handle result (cancelled status already set by cancel_job API)
                 if cancel_token.is_cancelled:
@@ -421,7 +431,9 @@ class JobExecutor:
                         JobStatus.COMPLETED,
                         progress=PROGRESS_COMPLETE,
                         content_info=result.content_info,
-                        download_stats=result.download_stats,
+                        download_stats=(
+                            None if mode is JobMode.CATALOG else result.download_stats
+                        ),
                     )
                     # Update subscription metadata with latest info from YouTube Music
                     if (

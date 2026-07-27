@@ -8,8 +8,9 @@ from uuid import UUID
 import pytest
 from yubal import AudioCodec
 from yubal_api.db.job_repository import JobRepository
-from yubal_api.domain.enums import JobSource, JobStatus
-from yubal_api.domain.job import Job
+from yubal_api.db.subscription import Subscription, SubscriptionType
+from yubal_api.domain.enums import JobMode, JobSource, JobStatus
+from yubal_api.domain.job import ContentInfo, Job
 from yubal_api.services.job_event_bus import JobEventBus
 from yubal_api.services.job_executor import JobExecutor
 from yubal_api.services.job_store import JobStore
@@ -22,6 +23,7 @@ class FakeJobStore:
 
     def __init__(self) -> None:
         self.transitions: list[tuple[str, JobStatus]] = []
+        self.transition_kwargs: list[dict[str, Any]] = []
         self.released: list[str] = []
         self._pending: list[Job] = []
 
@@ -33,6 +35,7 @@ class FakeJobStore:
         source: JobSource = JobSource.MANUAL,
         subscription_id: UUID | None = None,
         no_cache: bool = False,
+        mode: JobMode = JobMode.DOWNLOAD,
     ) -> JobCreateResult | None:
         job = Job(
             id="test-job",
@@ -42,11 +45,13 @@ class FakeJobStore:
             source=source,
             subscription_id=subscription_id,
             no_cache=no_cache,
+            mode=mode,
         )
         return JobCreateResult(job, should_start=True)
 
     def transition(self, job_id: str, status: JobStatus, **kwargs: Any) -> Job:
         self.transitions.append((job_id, status))
+        self.transition_kwargs.append(kwargs)
         return Job(id=job_id, url="", audio_format=AudioCodec.OPUS, status=status)
 
     def pop_next_pending(self) -> Job | None:
@@ -124,6 +129,56 @@ class TestExecutorRecovery:
 
         assert executor.resume_pending_jobs() is None
         assert executor.started_job_ids == []
+
+    def test_resume_preserves_recovered_catalog_mode(
+        self,
+        clock: Any,
+        id_generator: Any,
+        job_repository: JobRepository,
+        make_job: Any,
+        tmp_path: Any,
+    ) -> None:
+        """A restart dispatches persisted catalog intent, even from extraction."""
+        job_repository.create(
+            make_job(
+                id="catalog-recovery",
+                mode=JobMode.CATALOG,
+                status=JobStatus.FETCHING_INFO,
+            )
+        )
+        job_store = make_durable_store(clock, id_generator, job_repository)
+        job_store.recover()
+        executor = RecordingStartExecutor(job_store=job_store, base_path=tmp_path)
+
+        resumed = executor.resume_pending_jobs()
+
+        assert resumed is not None
+        assert resumed.mode is JobMode.CATALOG
+
+
+class TestCatalogJobCreation:
+    """Subscription catalog intents retain durable source metadata."""
+
+    def test_catalog_job_uses_generated_cap_and_manual_source(
+        self, tmp_path: Any
+    ) -> None:
+        store = FakeJobStore()
+        executor = RecordingStartExecutor(job_store=store, base_path=tmp_path)
+        generated = Subscription(
+            id=UUID(int=500),
+            type=SubscriptionType.PLAYLIST,
+            url="https://music.youtube.com/playlist?list=generated",
+            name="Generated",
+            max_items=500,
+        )
+
+        created = executor.create_catalog_job(generated)
+
+        assert created is not None
+        assert created.job.mode is JobMode.CATALOG
+        assert created.job.max_items == 500
+        assert created.job.source is JobSource.MANUAL
+        assert created.job.subscription_id == generated.id
 
 
 @pytest.mark.enable_socket
@@ -503,6 +558,45 @@ class TestExecutorCacheControl:
         await executor._run_job("test-job", "https://example.com", no_cache=True)
 
         assert captured == [True]
+
+
+@pytest.mark.enable_socket
+class TestExecutorCatalogMode:
+    """Catalog jobs complete after metadata extraction and catalog persistence."""
+
+    @pytest.mark.asyncio
+    async def test_catalog_job_only_transitions_fetching_to_completed(
+        self, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        store = FakeJobStore()
+        executor = JobExecutor(job_store=store, base_path=tmp_path)
+        calls: list[dict[str, Any]] = []
+
+        def capture_run(*_args: Any, **kwargs: Any) -> SyncResult:
+            calls.append(kwargs)
+            return SyncResult(
+                success=True,
+                content_info=ContentInfo(title="Catalog", artist="Artist"),
+            )
+
+        monkeypatch.setattr(
+            "yubal_api.services.job_executor.SyncService.run",
+            capture_run,
+        )
+
+        await executor._run_job(
+            "catalog-job",
+            "https://music.youtube.com/playlist?list=catalog",
+            subscription_id=UUID(int=77),
+            mode=JobMode.CATALOG,
+        )
+
+        assert calls == [{"metadata_only": True}]
+        assert [status for _, status in store.transitions] == [
+            JobStatus.FETCHING_INFO,
+            JobStatus.COMPLETED,
+        ]
+        assert store.transition_kwargs[-1]["download_stats"] is None
 
 
 @pytest.mark.enable_socket

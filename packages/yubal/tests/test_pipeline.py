@@ -327,6 +327,68 @@ class TestCatalogCallbacks:
 
         assert events == [("extracted", (single_track_metadata,)), ("result", skipped)]
 
+    def test_metadata_only_extracts_and_catalogs_without_media_services(
+        self,
+        single_track_metadata: TrackMetadata,
+        single_track_playlist_info: PlaylistInfo,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Cataloging must not construct a downloader, composer, or ReplayGain."""
+
+        class UnexpectedService:
+            def __init__(self, *_args: object, **_kwargs: object) -> None:
+                raise AssertionError("metadata-only work constructed a media service")
+
+        monkeypatch.setattr(
+            "yubal.services.playlist_download_service.DownloadService",
+            UnexpectedService,
+        )
+        monkeypatch.setattr(
+            "yubal.services.playlist_download_service.PlaylistArtifactsService",
+            UnexpectedService,
+        )
+        monkeypatch.setattr(
+            "yubal.services.playlist_download_service.ReplayGainService",
+            UnexpectedService,
+        )
+        config = PlaylistDownloadConfig(
+            download=DownloadConfig(base_path=tmp_path),
+            metadata_only=True,
+            apply_replaygain=True,
+        )
+        extractor = MagicMock(
+            extract=MagicMock(
+                return_value=iter(
+                    [
+                        ExtractProgress(
+                            current=1,
+                            total=1,
+                            playlist_total=1,
+                            skipped_by_reason={},
+                            track=single_track_metadata,
+                            playlist_info=single_track_playlist_info,
+                        )
+                    ]
+                )
+            )
+        )
+        extracted: list[tuple[TrackMetadata, ...]] = []
+
+        service = PlaylistDownloadService(
+            config=config,
+            client=MagicMock(),
+            extractor=extractor,
+            on_extracted=lambda tracks: extracted.append(tuple(tracks)),
+        )
+        progress = list(
+            service.download_playlist("https://music.youtube.com/playlist?list=test")
+        )
+
+        assert [item.phase for item in progress] == ["extracting"]
+        assert extracted == [(single_track_metadata,)]
+        assert service.get_result() is not None
+
     def test_extraction_callback_never_runs_after_partial_extraction_error(
         self,
         single_track_metadata: TrackMetadata,

@@ -7,7 +7,7 @@ from uuid import UUID
 import pytest
 from yubal import AudioCodec, PhaseStats
 from yubal_api.db.job_repository import JobRepository
-from yubal_api.domain.enums import JobSource, JobStatus
+from yubal_api.domain.enums import JobMode, JobSource, JobStatus
 from yubal_api.domain.job import ContentInfo
 from yubal_api.services.job_event_bus import JobEventBus
 from yubal_api.services.job_store import JobStore, PersistenceError
@@ -134,6 +134,28 @@ class TestDurability:
         assert job_repository.get(job.id) is not None
         assert checking_bus.events == [("created", job.id)]
         assert event_bus.events == []
+
+    def test_subscription_deduplication_is_shared_by_download_and_catalog_modes(
+        self, store: JobStore
+    ) -> None:
+        """A catalog refresh cannot overlap any media job for its subscription."""
+        subscription_id = UUID(int=91)
+        download = store.create(
+            "https://music.youtube.com/playlist?list=91",
+            subscription_id=subscription_id,
+            mode=JobMode.DOWNLOAD,
+        )
+        catalog = store.create(
+            "https://music.youtube.com/playlist?list=91",
+            subscription_id=subscription_id,
+            mode=JobMode.CATALOG,
+        )
+
+        assert download is not None
+        assert catalog is not None
+        assert catalog.deduplicated is True
+        assert catalog.job.id == download.job.id
+        assert catalog.job.mode is JobMode.DOWNLOAD
 
     def test_failed_persistence_emits_nothing_and_keeps_memory_empty(
         self, clock: Any, id_generator: Any, event_bus: RecordingJobEventBus

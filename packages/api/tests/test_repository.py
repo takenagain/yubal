@@ -1,6 +1,7 @@
 """Tests for subscription repository."""
 
-from uuid import uuid4
+from datetime import UTC, datetime
+from uuid import UUID, uuid4
 
 from yubal_api.db.subscription import Subscription, SubscriptionType
 from yubal_api.db.subscription_repository import SubscriptionRepository
@@ -72,6 +73,24 @@ class TestSubscriptionRepository:
         disabled = repository.list(enabled=False)
         assert len(disabled) == 1
         assert disabled[0].name == "Disabled Playlist"
+
+    def test_list_tie_breaks_equal_creation_times_by_id(
+        self, repository: SubscriptionRepository
+    ) -> None:
+        """Bootstrap order stays stable when imports share an identical timestamp."""
+        created_at = datetime(2026, 7, 27, tzinfo=UTC)
+        for item_id in (UUID(int=1), UUID(int=2)):
+            repository.create(
+                Subscription(
+                    id=item_id,
+                    type=SubscriptionType.PLAYLIST,
+                    url=f"https://music.youtube.com/playlist?list={item_id.int}",
+                    name=str(item_id.int),
+                    created_at=created_at,
+                )
+            )
+
+        assert [item.id for item in repository.list()] == [UUID(int=2), UUID(int=1)]
 
     def test_update(self, repository: SubscriptionRepository) -> None:
         """Should update subscription fields."""

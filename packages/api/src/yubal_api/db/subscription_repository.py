@@ -23,7 +23,10 @@ class SubscriptionRepository:
     ) -> list[Subscription]:
         """List subscriptions with optional filters."""
         with Session(self._engine) as session:
-            stmt = select(Subscription).order_by(col(Subscription.created_at).desc())
+            stmt = select(Subscription).order_by(
+                col(Subscription.created_at).desc(),
+                col(Subscription.id).desc(),
+            )
             if enabled is not None:
                 stmt = stmt.where(Subscription.enabled == enabled)
             if type is not None:

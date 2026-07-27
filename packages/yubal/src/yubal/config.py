@@ -90,6 +90,7 @@ class PlaylistDownloadConfig:
         apply_replaygain: Whether to apply ReplayGain tags using rsgain.
         cache_path: Directory for extraction cache. None disables caching.
         no_cache: Ignore existing metadata caches and refresh them from upstream.
+        metadata_only: Extract and report playlist metadata without media work.
     """
 
     download: DownloadConfig
@@ -100,4 +101,5 @@ class PlaylistDownloadConfig:
     apply_replaygain: bool = True
     cache_path: Path | None = None
     no_cache: bool = False
+    metadata_only: bool = False
     api: APIConfig = field(default_factory=APIConfig)

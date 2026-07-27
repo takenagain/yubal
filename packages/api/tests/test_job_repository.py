@@ -9,12 +9,13 @@ from uuid import UUID
 import pytest
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
+from pydantic import ValidationError
 from pytest import MonkeyPatch
 from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.engine import Engine
 from yubal import PhaseStats
 from yubal_api.db.job_repository import JobRepository
-from yubal_api.domain.enums import JobStatus
+from yubal_api.domain.enums import JobMode, JobStatus
 from yubal_api.domain.job import ContentInfo, Job
 
 
@@ -33,6 +34,61 @@ def test_round_trip_preserves_queue_intent(
 
     assert created.fifo_sequence == 1
     assert job_repository.get("job-1") == original
+
+
+def test_round_trip_preserves_catalog_mode(
+    job_repository: JobRepository, make_job: Callable[..., Job]
+) -> None:
+    """Execution mode is durable queue intent, not request-only metadata."""
+    original = make_job(id="catalog", mode=JobMode.CATALOG)
+
+    job_repository.create(original)
+
+    assert job_repository.get(original.id) == original
+
+
+def test_direct_sql_insert_defaults_mode_to_download(engine: Engine) -> None:
+    """Rows inserted outside the ORM stay compatible with normal downloads."""
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO jobs ("
+                "id, fifo_sequence, url, audio_format, no_cache, source, status, "
+                "progress, created_at"
+                ") VALUES ("
+                ":id, :fifo_sequence, :url, :audio_format, :no_cache, :source, "
+                ":status, :progress, :created_at"
+                ")"
+            ),
+            {
+                "id": "direct-mode",
+                "fifo_sequence": 1,
+                "url": "https://music.youtube.com/playlist?list=direct-mode",
+                "audio_format": "opus",
+                "no_cache": False,
+                "source": "manual",
+                "status": "pending",
+                "progress": 0.0,
+                "created_at": "2026-07-27 12:00:00",
+            },
+        )
+
+    direct = JobRepository(engine).get("direct-mode")
+
+    assert direct is not None
+    assert direct.mode is JobMode.DOWNLOAD
+
+
+def test_job_rejects_unknown_execution_mode() -> None:
+    """Persisted intent is constrained to dispatchable modes at the domain edge."""
+    with pytest.raises(ValidationError, match="mode"):
+        Job.model_validate(
+            {
+                "id": "bad-mode",
+                "url": "https://music.youtube.com/playlist?list=bad-mode",
+                "mode": "not-a-mode",
+            }
+        )
 
 
 def test_fifo_sequence_metadata_matches_migration_constraint(engine: Engine) -> None:
@@ -166,6 +222,12 @@ def test_migration_creates_durable_allocator_and_server_default(
     database_url = f"sqlite:///{tmp_path / 'jobs.db'}"
     engine = create_engine(database_url)
     migration = import_module("yubal_api.migrations.versions.c2f9e31a7b44_persist_jobs")
+    catalog_migration = import_module(
+        "yubal_api.migrations.versions.e7b14a90d2ce_add_track_catalog"
+    )
+    mode_migration = import_module(
+        "yubal_api.migrations.versions.f4a8b1c9d2e3_add_job_mode"
+    )
 
     with engine.begin() as connection:
         connection.execute(
@@ -208,6 +270,13 @@ def test_migration_creates_durable_allocator_and_server_default(
         replace_existing = connection.execute(
             text("SELECT replace_existing FROM jobs WHERE id = 'direct-migration'")
         ).scalar_one()
+        for current_migration in (catalog_migration, mode_migration):
+            monkeypatch.setattr(
+                current_migration,
+                "op",
+                Operations(MigrationContext.configure(connection)),
+            )
+            current_migration.upgrade()
 
     assert "AUTOINCREMENT" in allocator_sql
     assert bool(replace_existing) is False
@@ -222,6 +291,67 @@ def test_migration_creates_durable_allocator_and_server_default(
     second = reopened.create(make_job(id="second"))
 
     assert second.fifo_sequence == 2
+
+
+def test_job_mode_migration_defaults_existing_rows_and_reverses(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    """Upgrading the current catalog head keeps every old job dispatchable."""
+    engine = create_engine(f"sqlite:///{tmp_path / 'job-mode.db'}")
+    jobs_migration = import_module(
+        "yubal_api.migrations.versions.c2f9e31a7b44_persist_jobs"
+    )
+    catalog_migration = import_module(
+        "yubal_api.migrations.versions.e7b14a90d2ce_add_track_catalog"
+    )
+    mode_migration = import_module(
+        "yubal_api.migrations.versions.f4a8b1c9d2e3_add_job_mode"
+    )
+
+    with engine.begin() as connection:
+        connection.execute(
+            text("CREATE TABLE subscriptions (id CHAR(32) NOT NULL PRIMARY KEY)")
+        )
+        for migration in (jobs_migration, catalog_migration):
+            monkeypatch.setattr(
+                migration,
+                "op",
+                Operations(MigrationContext.configure(connection)),
+            )
+            migration.upgrade()
+        connection.execute(
+            text(
+                "INSERT INTO jobs (id, fifo_sequence, url, audio_format, no_cache, "
+                "source, status, progress, created_at) VALUES "
+                "('old-job', 1, 'https://music.youtube.com/playlist?list=old', "
+                "'opus', 0, 'manual', 'pending', 0, '2026-07-27 12:00:00')"
+            )
+        )
+        monkeypatch.setattr(
+            mode_migration,
+            "op",
+            Operations(MigrationContext.configure(connection)),
+        )
+        mode_migration.upgrade()
+        modes = connection.execute(text("SELECT mode FROM jobs")).scalars().all()
+        connection.execute(
+            text(
+                "INSERT INTO jobs (id, fifo_sequence, url, audio_format, no_cache, "
+                "source, status, progress, created_at) VALUES "
+                "('direct-job', 2, 'https://music.youtube.com/playlist?list=direct', "
+                "'opus', 0, 'manual', 'pending', 0, '2026-07-27 12:00:00')"
+            )
+        )
+        direct_mode = connection.execute(
+            text("SELECT mode FROM jobs WHERE id = 'direct-job'")
+        ).scalar_one()
+        mode_migration.downgrade()
+
+        assert modes == ["download"]
+        assert direct_mode == "download"
+        assert "mode" not in {
+            column["name"] for column in inspect(connection).get_columns("jobs")
+        }
 
 
 def test_round_trip_preserves_nested_pydantic_values(

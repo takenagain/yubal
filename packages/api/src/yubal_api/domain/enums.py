@@ -32,3 +32,10 @@ class JobSource(StrEnum):
 
     MANUAL = "manual"
     SCHEDULER = "scheduler"
+
+
+class JobMode(StrEnum):
+    """The durable execution behavior requested for a job."""
+
+    DOWNLOAD = "download"
+    CATALOG = "catalog"

@@ -116,3 +116,26 @@ class TestSyncServiceAudioQuality:
         assert result.success is False
         assert mock_create.call_args.kwargs["on_extracted"] is callbacks.on_extracted
         assert mock_create.call_args.kwargs["on_result"] is callbacks.on_result
+
+    def test_metadata_only_reaches_the_core_playlist_configuration(
+        self, tmp_path: Path
+    ) -> None:
+        """Catalog jobs preserve extraction configuration but skip media phases."""
+        service = SyncService(base_path=tmp_path, audio_format="opus")
+
+        with patch(
+            "yubal_api.services.sync_service.create_playlist_downloader"
+        ) as mock_create:
+            downloader = MagicMock()
+            downloader.download_playlist.return_value = iter([])
+            downloader.get_result.return_value = None
+            mock_create.return_value = downloader
+
+            service.run(
+                "https://example.com",
+                None,
+                __import__("yubal").CancelToken(),
+                metadata_only=True,
+            )
+
+        assert mock_create.call_args.args[0].metadata_only is True

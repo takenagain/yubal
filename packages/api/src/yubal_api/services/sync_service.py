@@ -313,6 +313,7 @@ class SyncService:
         no_cache: bool = False,
         *,
         callbacks: SyncCallbacks | None = None,
+        metadata_only: bool = False,
     ) -> SyncResult:
         """Execute the full extraction and download workflow.
 
@@ -367,6 +368,7 @@ class SyncService:
                 self.ytmusicapi_retry_backoff_max_seconds
             ),
             callbacks=callbacks,
+            metadata_only=metadata_only,
         )
         return workflow.execute()
 
@@ -413,6 +415,7 @@ class _SyncWorkflow:
     ytmusicapi_retry_backoff_base_seconds: float
     ytmusicapi_retry_backoff_max_seconds: float
     callbacks: SyncCallbacks | None
+    metadata_only: bool
 
     # Workflow state
     content_info: ContentInfo | None = field(default=None, init=False)
@@ -476,6 +479,7 @@ class _SyncWorkflow:
             apply_replaygain=self.apply_replaygain,
             cache_path=self.cache_path,
             no_cache=self.no_cache,
+            metadata_only=self.metadata_only,
             api=APIConfig(
                 request_sleep_min_seconds=self.ytmusicapi_sleep_min_seconds,
                 request_sleep_max_seconds=self.ytmusicapi_sleep_max_seconds,

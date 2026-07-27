@@ -115,15 +115,14 @@ class PlaylistDownloadService:
         self._extractor = extractor or MetadataExtractorService(
             client, download_ugc=config.download.download_ugc
         )
-        self._downloader = downloader or DownloadService(
-            config.download,
-            cookies_path=cookies_path,
-            ytmusic_client=client,
-        )
-        self._composer = composer or PlaylistArtifactsService(
-            ascii_filenames=config.download.ascii_filenames,
-        )
-        self._replaygain = replaygain or ReplayGainService()
+        self._client = client
+        self._cookies_path = cookies_path
+        # Media-only collaborators remain lazy so metadata-only work never
+        # constructs yt-dlp, artifact, or ReplayGain services.  Explicitly
+        # injected test/consumer dependencies retain their normal behavior.
+        self._downloader = downloader
+        self._composer = composer
+        self._replaygain = replaygain
         self._cache = (
             ExtractionCache(config.cache_path)
             if config.cache_path and not config.no_cache
@@ -255,6 +254,17 @@ class PlaylistDownloadService:
 
             if self._on_extracted is not None:
                 self._on_extracted(extracted_tracks)
+
+            if self._config.metadata_only:
+                self._last_result = self._build_final_result(
+                    playlist_info,
+                    [],
+                    ArtifactPaths(),
+                )
+                if self._resume_cache is not None:
+                    self._resume_cache.mark_complete(url)
+                logger.info("Playlist catalog complete", extra={"status": "success"})
+                return
 
             # Phase 2: Download tracks to disk
             download_results: list[DownloadResult] = []
@@ -488,7 +498,7 @@ class PlaylistDownloadService:
             extra={"phase": "downloading", "phase_num": 2},
         )
 
-        for progress in self._downloader.download_tracks(tracks, cancel_token):
+        for progress in self._get_downloader().download_tracks(tracks, cancel_token):
             yield (
                 PlaylistProgress(
                     phase="downloading",
@@ -601,7 +611,7 @@ class PlaylistDownloadService:
             ArtifactPaths(),
         )
 
-        artifact_paths = self._composer.compose(
+        artifact_paths = self._get_composer().compose(
             self._config.download.base_path,
             playlist_info,
             results,
@@ -686,7 +696,7 @@ class PlaylistDownloadService:
             message=f"Applying ReplayGain ({mode_desc})...",
         )
 
-        success = self._replaygain.apply_replaygain(
+        success = self._get_replaygain().apply_replaygain(
             downloaded_files,
             self._config.download.codec,
             album_mode=is_complete_album,
@@ -707,6 +717,30 @@ class PlaylistDownloadService:
                 total=1,
                 message="ReplayGain skipped (rsgain unavailable or failed)",
             )
+
+    def _get_downloader(self) -> DownloadService:
+        """Construct the media downloader only when a media phase actually starts."""
+        if self._downloader is None:
+            self._downloader = DownloadService(
+                self._config.download,
+                cookies_path=self._cookies_path,
+                ytmusic_client=self._client,
+            )
+        return self._downloader
+
+    def _get_composer(self) -> PlaylistArtifactsProtocol:
+        """Construct artifact writing only for normal download jobs."""
+        if self._composer is None:
+            self._composer = PlaylistArtifactsService(
+                ascii_filenames=self._config.download.ascii_filenames,
+            )
+        return self._composer
+
+    def _get_replaygain(self) -> ReplayGainProtocol:
+        """Construct ReplayGain processing only if a normal run needs it."""
+        if self._replaygain is None:
+            self._replaygain = ReplayGainService()
+        return self._replaygain
 
     # ============================================================================
     # RESULT CONSTRUCTION - Build final result object
