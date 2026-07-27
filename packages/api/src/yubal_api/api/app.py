@@ -245,6 +245,15 @@ def create_api_router() -> APIRouter:
     return api_router
 
 
+async def _drain_executor_after_shutdown(services: Services) -> bool:
+    """Await cancelled workers without letting cleanup errors mask the cause."""
+    try:
+        return await services.job_executor.drain()
+    except BaseException:
+        logger.exception("Failed to drain job workers during shutdown")
+        return False
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     """Application lifespan handler for startup/shutdown."""
@@ -280,12 +289,17 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         # startup error even if shutdown or cleanup also fails.
         try:
             services.shutdown_coordinator.begin_shutdown()
-        except Exception:
+        except BaseException:
             logger.exception("Failed to stop jobs after startup failure")
-        try:
-            services.close()
-        except Exception:
-            logger.exception("Failed to clean up services after startup failure")
+        if await _drain_executor_after_shutdown(services):
+            try:
+                services.close()
+            except BaseException:
+                logger.exception("Failed to clean up services after startup failure")
+        else:
+            logger.error(
+                "Skipping service cleanup because job workers are still active"
+            )
         raise
 
     yield
@@ -296,6 +310,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
     # Stop scheduler after new worker starts have been disabled.
     await services.scheduler.stop()
+
+    if not await _drain_executor_after_shutdown(services):
+        logger.error("Skipping service cleanup because job workers are still active")
+        return
 
     # Suppress logging to prevent post-prompt messages
     suppress_logging()

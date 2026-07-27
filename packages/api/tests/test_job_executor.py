@@ -271,6 +271,51 @@ class TestExecutorGracefulShutdown:
         assert resumed_active.id == active[0].id
         assert job_store.get(pending[0].id).status == JobStatus.PENDING
 
+    @pytest.mark.asyncio
+    async def test_bounded_drain_does_not_cancel_worker_when_wait_times_out(
+        self,
+        clock: Any,
+        id_generator: Any,
+        job_repository: JobRepository,
+        tmp_path: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A bounded join may time out but must not abort the worker it awaits."""
+        job_store = make_durable_store(clock, id_generator, job_repository)
+        active = job_store.create("https://music.youtube.com/playlist?list=active")
+        assert active is not None
+        worker_started = asyncio.Event()
+        allow_worker_finish = asyncio.Event()
+        worker_cancelled = False
+
+        async def controlled_to_thread(
+            _function: Any, *args: Any, **kwargs: Any
+        ) -> SyncResult:
+            del args, kwargs
+            nonlocal worker_cancelled
+            worker_started.set()
+            try:
+                await allow_worker_finish.wait()
+            except asyncio.CancelledError:
+                worker_cancelled = True
+                raise
+            return SyncResult(success=True)
+
+        monkeypatch.setattr(
+            "yubal_api.services.job_executor.asyncio.to_thread", controlled_to_thread
+        )
+        executor = JobExecutor(job_store=job_store, base_path=tmp_path)
+
+        executor.start_job(active[0])
+        await asyncio.wait_for(worker_started.wait(), timeout=1.0)
+        executor.begin_shutdown()
+        try:
+            assert await executor.drain(timeout_seconds=0.01) is False
+            assert worker_cancelled is False
+        finally:
+            allow_worker_finish.set()
+            await asyncio.gather(*executor._background_tasks, return_exceptions=True)
+
 
 @pytest.mark.enable_socket
 class TestExecutorTimeout:

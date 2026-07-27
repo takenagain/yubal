@@ -30,7 +30,7 @@ async def test_lifespan_builds_job_repository_from_the_shared_engine(
     )
     services = SimpleNamespace(
         job_store=MagicMock(),
-        job_executor=MagicMock(),
+        job_executor=MagicMock(drain=AsyncMock(return_value=True)),
         scheduler=SimpleNamespace(start=MagicMock(), stop=AsyncMock()),
         shutdown_coordinator=MagicMock(),
         close=MagicMock(),

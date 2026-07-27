@@ -19,6 +19,7 @@ from yubal_api.services.sync_service import SyncService
 logger = logging.getLogger(__name__)
 
 PROGRESS_COMPLETE = 100.0
+DEFAULT_DRAIN_TIMEOUT_SECONDS = 30.0
 
 
 class JobExecutor:
@@ -248,6 +249,34 @@ class JobExecutor:
         """
         self._shutting_down = True
         return self.cancel_all_jobs()
+
+    async def drain(
+        self, timeout_seconds: float = DEFAULT_DRAIN_TIMEOUT_SECONDS
+    ) -> bool:
+        """Await currently running workers after shutdown without hanging forever.
+
+        Call :meth:`begin_shutdown` first so no completed worker can hand work
+        to the next queued job.  A timeout leaves resource cleanup to the caller:
+        closing shared services while a worker is still running is unsafe.
+
+        Returns:
+            ``True`` when every currently tracked worker completed, otherwise
+            ``False`` after the bounded wait elapsed.
+        """
+        tasks = tuple(self._background_tasks)
+        if not tasks:
+            return True
+
+        joined_tasks = asyncio.gather(*tasks, return_exceptions=True)
+        try:
+            await asyncio.wait_for(
+                asyncio.shield(joined_tasks),
+                timeout=timeout_seconds,
+            )
+        except TimeoutError:
+            logger.warning("Timed out waiting for %d job worker(s) to stop", len(tasks))
+            return False
+        return True
 
     async def _run_job(
         self,
