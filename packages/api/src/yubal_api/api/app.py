@@ -35,8 +35,10 @@ from yubal_api.api.routes import (
     health,
     info,
     jobs,
+    library,
     logs,
     scheduler,
+    status,
     subscriptions,
 )
 from yubal_api.db import (
@@ -53,14 +55,18 @@ from yubal_api.schemas.jobs import (
     UpdatedEvent,
 )
 from yubal_api.schemas.logs import LogEntry
+from yubal_api.services.catalog_bootstrap import CatalogBootstrap
 from yubal_api.services.catalog_service import CatalogService
+from yubal_api.services.cookie_file_service import CookieFileService
 from yubal_api.services.job_event_bus import JobEventBus
 from yubal_api.services.job_executor import JobExecutor
 from yubal_api.services.job_store import JobStore
+from yubal_api.services.library_service import LibraryService
 from yubal_api.services.log_buffer import BufferHandler, LogBuffer
 from yubal_api.services.playlist_info_service import PlaylistInfoService
 from yubal_api.services.scheduler import Scheduler
 from yubal_api.services.shutdown_coordinator import ShutdownCoordinator
+from yubal_api.services.status_service import StatusService
 from yubal_api.services.subscription_service import SubscriptionService
 from yubal_api.services.track_download_service import create_track_download_service
 from yubal_api.settings import get_settings
@@ -260,6 +266,24 @@ def create_services(
         job_executor=job_executor,
         settings=settings,
     )
+    catalog_bootstrap = CatalogBootstrap(repository, job_executor)
+    cookie_file_service = CookieFileService(settings.cookies_file)
+    library_service = LibraryService(
+        repository,
+        track_repository,
+        job_store,
+        job_executor,
+        catalog_bootstrap,
+        settings.data,
+    )
+    status_service = StatusService(
+        job_store,
+        repository,
+        library_service,
+        log_buffer,
+        cookie_file_service,
+        settings.quality_guard_status_path,
+    )
 
     # Wire up coordinator with executor
     shutdown_coordinator.set_job_executor(job_executor)
@@ -272,6 +296,11 @@ def create_services(
         scheduler=scheduler_service,
         job_event_bus=job_event_bus,
         log_buffer=log_buffer,
+        track_repository=track_repository,
+        catalog_bootstrap=catalog_bootstrap,
+        cookie_file_service=cookie_file_service,
+        library_service=library_service,
+        status_service=status_service,
     )
 
 
@@ -284,8 +313,12 @@ def create_api_router() -> APIRouter:
     api_router.include_router(jobs.router)
     api_router.include_router(logs.router)
     api_router.include_router(cookies.router)
+    # Literal library actions must precede dynamic subscription CRUD routes so
+    # /subscriptions/catalog is never parsed as a UUID.
+    api_router.include_router(library.router)
     api_router.include_router(subscriptions.router)
     api_router.include_router(scheduler.router)
+    api_router.include_router(status.router)
     return api_router
 
 

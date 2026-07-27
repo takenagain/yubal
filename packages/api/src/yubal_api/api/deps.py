@@ -20,9 +20,11 @@ from yubal_api.api.container import Services, get_services
 from yubal_api.services.job_event_bus import JobEventBus
 from yubal_api.services.job_executor import JobExecutor
 from yubal_api.services.job_store import JobStore
+from yubal_api.services.library_service import LibraryService
 from yubal_api.services.log_buffer import LogBuffer
 from yubal_api.services.playlist_info_service import PlaylistInfoService
 from yubal_api.services.scheduler import Scheduler
+from yubal_api.services.status_service import StatusService
 from yubal_api.services.subscription_service import SubscriptionService
 from yubal_api.settings import Settings, get_settings
 
@@ -61,6 +63,20 @@ SchedulerDep = Annotated[Scheduler, Depends(_get_scheduler)]
 SubscriptionServiceDep = Annotated[
     SubscriptionService, Depends(_get_subscription_service)
 ]
+
+
+def _get_library_service(services: ServicesDep) -> LibraryService:
+    """Get the browser-safe playlist library service."""
+    return services.library_service
+
+
+def _get_status_service(services: ServicesDep) -> StatusService:
+    """Get the watcher-equivalent status service."""
+    return services.status_service
+
+
+LibraryServiceDep = Annotated[LibraryService, Depends(_get_library_service)]
+StatusServiceDep = Annotated[StatusService, Depends(_get_status_service)]
 
 
 def _get_job_event_bus(services: ServicesDep) -> JobEventBus:

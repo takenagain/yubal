@@ -4,12 +4,16 @@ from uuid import UUID
 
 from fastapi import APIRouter, status
 
-from yubal_api.api.deps import SchedulerDep, SubscriptionServiceDep
+from yubal_api.api.deps import (
+    LibraryServiceDep,
+    SchedulerDep,
+    SubscriptionServiceDep,
+)
 from yubal_api.api.exceptions import QueueFullError
 from yubal_api.db.subscription import SubscriptionType
+from yubal_api.schemas.library import SubscriptionOverviewList
 from yubal_api.schemas.subscriptions import (
     SubscriptionCreate,
-    SubscriptionListResponse,
     SubscriptionResponse,
     SubscriptionUpdate,
     SyncResponse,
@@ -39,16 +43,15 @@ async def sync_all_subscriptions(
 # =============================================================================
 
 
-@router.get("", response_model=SubscriptionListResponse)
+@router.get("", response_model=SubscriptionOverviewList)
 def list_subscriptions(
-    service: SubscriptionServiceDep,
+    service: LibraryServiceDep,
     enabled: bool | None = None,
     type: SubscriptionType | None = None,
-) -> SubscriptionListResponse:
-    """List all subscriptions."""
-    subscriptions = service.list(enabled=enabled, type=type)
-    return SubscriptionListResponse(
-        items=[SubscriptionResponse.model_validate(s) for s in subscriptions]
+) -> SubscriptionOverviewList:
+    """List all subscriptions with effective catalog and durable-job summaries."""
+    return SubscriptionOverviewList(
+        items=service.list_subscriptions(enabled=enabled, type=type)
     )
 
 

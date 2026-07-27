@@ -56,6 +56,10 @@ class Settings(BaseSettings):
     # Path settings (default to root-relative paths)
     data: Path = Field(default_factory=Path, description="Music library")
     config: Path = Field(default_factory=Path, description="Config directory")
+    quality_guard_status_path: Path = Field(
+        default_factory=Path,
+        description="External quality-guard status JSON",
+    )
 
     # Reverse proxy
     base_path: str = Field(
@@ -169,6 +173,10 @@ class Settings(BaseSettings):
             data["data"] = root / "data"
         if not data.get("config"):
             data["config"] = root / "config"
+        if not data.get("quality_guard_status_path"):
+            data["quality_guard_status_path"] = (
+                root / "backup-state" / "quality-guard" / "status.json"
+            )
         return data
 
     @property

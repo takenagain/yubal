@@ -9,39 +9,21 @@ import asyncio
 from fastapi import APIRouter
 
 from yubal_api.api.deps import CookiesFileDep, YtdlpDirDep
-from yubal_api.api.exceptions import CookieValidationError
 from yubal_api.schemas.cookies import (
     CookiesStatusResponse,
     CookiesUploadRequest,
     CookiesUploadResponse,
 )
+from yubal_api.services.cookie_file_service import CookieFileService
 
 router = APIRouter(prefix="/cookies", tags=["cookies"])
 
 
-def _validate_netscape_cookies(content: str) -> None:
-    """Validate that content is in Netscape cookie format.
-
-    Raises CookieValidationError if validation fails.
-    """
-    content = content.strip()
-    if not content:
-        raise CookieValidationError("Cookie file is empty")
-
-    first_line = content.split("\n")[0]
-    # Netscape format: starts with comment (# Netscape...) or domain entry
-    if not first_line.startswith(("#", ".")):
-        raise CookieValidationError(
-            "Invalid cookie format. Expected Netscape format "
-            "(file should start with '# Netscape HTTP Cookie File' or a domain entry)"
-        )
-
-
 @router.get("/status")
 async def cookies_status(cookies_file: CookiesFileDep) -> CookiesStatusResponse:
-    """Check if cookies file is configured."""
-    exists = await asyncio.to_thread(cookies_file.exists)
-    return CookiesStatusResponse(configured=exists)
+    """Return conservative cookie age guidance without exposing content."""
+    service = CookieFileService(cookies_file)
+    return await asyncio.to_thread(service.status)
 
 
 @router.post("")
@@ -55,10 +37,9 @@ async def upload_cookies(
     The cookie file enables downloading from private playlists
     and accessing age-restricted content on YouTube Music.
     """
-    _validate_netscape_cookies(body.content)
-
     await asyncio.to_thread(ytdlp_dir.mkdir, parents=True, exist_ok=True)
-    await asyncio.to_thread(cookies_file.write_text, body.content)
+    service = CookieFileService(cookies_file)
+    await asyncio.to_thread(service.install, body.content)
     return CookiesUploadResponse(status="ok")
 
 

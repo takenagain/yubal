@@ -120,6 +120,9 @@ class CatalogCounts:
     downloaded: int
     failed: int
     unknown: int
+    missing: int = 0
+    queued: int = 0
+    replacing: int = 0
 
 
 class TrackRepository:
@@ -256,6 +259,28 @@ class TrackRepository:
                 limit=query.limit,
             )
 
+    def list_all_subscription_tracks(self) -> list[SubscriptionTrack]:
+        """Return every ordered membership in one query for bulk overviews."""
+        statement = (
+            select(SubscriptionTrackRecord, TrackRecord)
+            .join(
+                TrackRecord,
+                col(SubscriptionTrackRecord.video_id) == col(TrackRecord.video_id),
+            )
+            .order_by(
+                col(SubscriptionTrackRecord.subscription_id),
+                col(SubscriptionTrackRecord.position),
+            )
+        )
+        with Session(self._engine) as session:
+            return [self._joined_track(*row) for row in session.exec(statement).all()]
+
+    def list_tracks(self) -> list[TrackRecord]:
+        """Return detached canonical tracks for global measured-quality summaries."""
+        with Session(self._engine) as session:
+            records = session.exec(select(TrackRecord)).all()
+            return [self._detached_track(record) for record in records]
+
     def catalog_counts(self, subscription_id: UUID | None = None) -> CatalogCounts:
         """Count canonical tracks by their persisted download result state."""
         statement = select(TrackRecord)
@@ -272,6 +297,9 @@ class TrackRepository:
             downloaded=sum(status == "downloaded" for status in statuses),
             failed=sum(status == "failed" for status in statuses),
             unknown=sum(status == "unknown" for status in statuses),
+            missing=sum(status == "missing" for status in statuses),
+            queued=sum(status == "queued" for status in statuses),
+            replacing=sum(status == "replacing" for status in statuses),
         )
 
     def track_count(self) -> int:

@@ -77,6 +77,19 @@ class QueueFullError(APIError):
         super().__init__("Job queue is full. Wait for existing jobs to complete.")
 
 
+class CatalogQueueFullError(QueueFullError):
+    """A bulk catalog enqueue stopped after committing a durable prefix."""
+
+    def __init__(
+        self,
+        enqueued_job_ids: list[str],
+        failed_subscription_id: UUID,
+    ) -> None:
+        self.enqueued_job_ids = enqueued_job_ids
+        self.failed_subscription_id = failed_subscription_id
+        super().__init__()
+
+
 # -- Subscription Exceptions --
 
 
@@ -111,6 +124,16 @@ class MetadataFetchError(APIError):
     def __init__(self, message: str, upstream_error: str | None = None) -> None:
         self.upstream_error = upstream_error
         super().__init__(message)
+
+
+class TrackMembershipNotFoundError(APIError):
+    """A generic membership miss that does not reveal resource existence."""
+
+    status_code = status.HTTP_404_NOT_FOUND
+    error_code = "track_not_found"
+
+    def __init__(self) -> None:
+        super().__init__("Track not found")
 
 
 # -- Sync Operation Exceptions --
@@ -170,7 +193,7 @@ def register_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(APIError)
     async def api_error_handler(request: Request, exc: APIError) -> JSONResponse:
         """Generic handler for all APIError subclasses."""
-        content: dict[str, str | None] = {
+        content: dict[str, Any] = {
             "error": exc.error_code,
             "message": exc.message,
         }
@@ -180,5 +203,11 @@ def register_exception_handlers(app: FastAPI) -> None:
             value = getattr(exc, field, None)
             if value is not None:
                 content[field] = str(value)
+        enqueued_job_ids = getattr(exc, "enqueued_job_ids", None)
+        if enqueued_job_ids is not None:
+            content["enqueued_job_ids"] = enqueued_job_ids
+        failed_subscription_id = getattr(exc, "failed_subscription_id", None)
+        if failed_subscription_id is not None:
+            content["failed_subscription_id"] = str(failed_subscription_id)
 
         return JSONResponse(status_code=exc.status_code, content=content)
