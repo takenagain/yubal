@@ -6,7 +6,7 @@ import mimetypes
 import re
 import shutil
 import uuid
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from datetime import datetime
 from importlib.metadata import version
@@ -126,7 +126,10 @@ def run_migrations() -> None:
 
 
 def create_services(
-    repository: SubscriptionRepository, job_repository: JobRepository
+    repository: SubscriptionRepository,
+    job_repository: JobRepository,
+    *,
+    executor_class: type[JobExecutor] = JobExecutor,
 ) -> Services:
     """Create all application services with proper dependency wiring.
 
@@ -176,7 +179,7 @@ def create_services(
         playlist_info=playlist_info,
     )
 
-    job_executor = JobExecutor(
+    job_executor = executor_class(
         job_store=job_store,
         base_path=settings.data,
         audio_format=settings.audio_format,
@@ -261,17 +264,26 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     logger.info("Starting application...")
 
     # Run database migrations (in thread to avoid blocking event loop)
-    await asyncio.to_thread(run_migrations)
+    migration_runner = getattr(app.state, "migration_runner", run_migrations)
+    await asyncio.to_thread(migration_runner)
     logger.info("Database migrations complete")
 
     # Create database engine
-    db_path = settings.db_path
+    db_path = getattr(app.state, "database_path", settings.db_path)
     engine = create_db_engine(db_path)
 
     # Create services with database repository
     repository = SubscriptionRepository(engine)
     job_repository = JobRepository(engine)
-    services = create_services(repository, job_repository)
+    executor_class = getattr(app.state, "executor_class", JobExecutor)
+    if executor_class is JobExecutor:
+        services = create_services(repository, job_repository)
+    else:
+        services = create_services(
+            repository,
+            job_repository,
+            executor_class=executor_class,
+        )
     app.state.services = services
     logger.info("Services initialized")
 
@@ -440,7 +452,12 @@ class SPAStaticFiles(StaticFiles):
             raise
 
 
-def create_app() -> FastAPI:
+def create_app(
+    *,
+    database_path: Path | None = None,
+    executor_class: type[JobExecutor] | None = None,
+    migration_runner: Callable[[], None] | None = None,
+) -> FastAPI:
     """Create and configure the main FastAPI application."""
     settings = get_settings()
     base_path = settings.base_path
@@ -455,6 +472,13 @@ def create_app() -> FastAPI:
         redoc_url=f"{base_path}/redoc",
         openapi_url=f"{base_path}/openapi.json",
     )
+
+    if database_path is not None:
+        app.state.database_path = database_path
+    if executor_class is not None:
+        app.state.executor_class = executor_class
+    if migration_runner is not None:
+        app.state.migration_runner = migration_runner
 
     # Register exception handlers
     register_exception_handlers(app)

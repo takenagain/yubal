@@ -8,11 +8,14 @@ This module provides shared fixtures organized into:
 
 from collections.abc import Callable, Generator
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
 import pytest
+from fastapi import FastAPI
 from sqlalchemy.engine import Engine
 from sqlalchemy.pool import StaticPool
 from sqlmodel import SQLModel, create_engine
@@ -21,6 +24,20 @@ from yubal_api.db.job_repository import JobRepository
 from yubal_api.db.subscription_repository import SubscriptionRepository
 from yubal_api.domain.enums import JobSource, JobStatus
 from yubal_api.domain.job import ContentInfo, Job
+from yubal_api.services.job_executor import JobExecutor
+
+
+class ControlledJobExecutor(JobExecutor):
+    """Record durable claims without beginning media or network work."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.started_job_ids: list[str] = []
+
+    def start_job(self, job: Job) -> None:
+        """Keep the claimed worker slot observable and idle for the test."""
+        self.started_job_ids.append(job.id)
+
 
 # =============================================================================
 # Database Fixtures
@@ -49,6 +66,34 @@ def repository(engine: Engine) -> SubscriptionRepository:
 def job_repository(engine: Engine) -> JobRepository:
     """Create a job repository with the test engine."""
     return JobRepository(engine)
+
+
+@pytest.fixture
+def create_test_app(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> Generator[Callable[[Path], FastAPI], None, None]:
+    """Build an app whose lifespan uses a test database and idle executor."""
+    root = tmp_path / "app-root"
+    monkeypatch.setenv("YUBAL_ROOT", str(root))
+    monkeypatch.setenv("YUBAL_CONFIG", str(root / "config"))
+    monkeypatch.setenv("YUBAL_DATA", str(root / "data"))
+    monkeypatch.setenv("YUBAL_TEMP", str(root / "temp"))
+    monkeypatch.setenv("YUBAL_SCHEDULER_ENABLED", "false")
+
+    from yubal_api.settings import get_settings
+
+    get_settings.cache_clear()
+    from yubal_api.api.app import create_app
+
+    def _create(database_path: Path) -> FastAPI:
+        return create_app(
+            database_path=database_path,
+            executor_class=ControlledJobExecutor,
+            migration_runner=lambda: None,
+        )
+
+    yield _create
+    get_settings.cache_clear()
 
 
 # =============================================================================
