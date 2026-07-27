@@ -266,17 +266,36 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     app.state.services = services
     logger.info("Services initialized")
 
-    # Start scheduler
-    services.scheduler.start()
+    try:
+        # Recovery is deliberately complete before scheduler work can enqueue a
+        # competing job.  resume_pending_jobs claims one durable FIFO slot.
+        services.job_store.recover()
+        services.job_executor.resume_pending_jobs()
+
+        # Start scheduler
+        services.scheduler.start()
+    except BaseException:
+        # Startup has no lifespan teardown after a failed pre-yield phase.
+        # Stop any worker resumed before the failure, then preserve the original
+        # startup error even if shutdown or cleanup also fails.
+        try:
+            services.shutdown_coordinator.begin_shutdown()
+        except Exception:
+            logger.exception("Failed to stop jobs after startup failure")
+        try:
+            services.close()
+        except Exception:
+            logger.exception("Failed to clean up services after startup failure")
+        raise
 
     yield
 
-    # Shutdown sequence
-    # Stop scheduler first
-    await services.scheduler.stop()
-
-    # Cancel any running jobs
+    # Enter executor shutdown mode before awaiting scheduler cleanup.  This
+    # closes the queue-handoff window while scheduler.stop() yields.
     services.shutdown_coordinator.begin_shutdown()
+
+    # Stop scheduler after new worker starts have been disabled.
+    await services.scheduler.stop()
 
     # Suppress logging to prevent post-prompt messages
     suppress_logging()

@@ -29,6 +29,8 @@ async def test_lifespan_builds_job_repository_from_the_shared_engine(
         temp=tmp_path / "tmp",
     )
     services = SimpleNamespace(
+        job_store=MagicMock(),
+        job_executor=MagicMock(),
         scheduler=SimpleNamespace(start=MagicMock(), stop=AsyncMock()),
         shutdown_coordinator=MagicMock(),
         close=MagicMock(),
@@ -56,3 +58,5 @@ async def test_lifespan_builds_job_repository_from_the_shared_engine(
         assert app.state.services is services
 
     create_services.assert_called_once_with(subscription_repository, job_repository)
+    services.job_store.recover.assert_called_once_with()
+    services.job_executor.resume_pending_jobs.assert_called_once_with()

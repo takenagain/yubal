@@ -36,6 +36,6 @@ class ShutdownCoordinator:
 
         cancelled = 0
         if self._job_executor:
-            cancelled = self._job_executor.cancel_all_jobs()
+            cancelled = self._job_executor.begin_shutdown()
 
         return cancelled

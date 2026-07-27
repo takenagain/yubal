@@ -1,14 +1,18 @@
-"""Tests for JobExecutor timeout enforcement."""
+"""Tests for JobExecutor lifecycle, timeout enforcement, and recovery."""
 
+import asyncio
 import time
 from typing import Any
 from uuid import UUID
 
 import pytest
 from yubal import AudioCodec
+from yubal_api.db.job_repository import JobRepository
 from yubal_api.domain.enums import JobSource, JobStatus
 from yubal_api.domain.job import Job
+from yubal_api.services.job_event_bus import JobEventBus
 from yubal_api.services.job_executor import JobExecutor
+from yubal_api.services.job_store import JobStore
 from yubal_api.services.sync_service import SyncResult, SyncService
 
 
@@ -50,6 +54,222 @@ class FakeJobStore:
     def release_active(self, job_id: str) -> bool:
         self.released.append(job_id)
         return True
+
+
+class RecordingStartExecutor(JobExecutor):
+    """Exercise recovery claims without starting external sync work."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.started_job_ids: list[str] = []
+
+    def start_job(self, job: Job) -> None:
+        self.started_job_ids.append(job.id)
+
+
+def make_durable_store(
+    clock: Any, id_generator: Any, job_repository: JobRepository
+) -> JobStore:
+    """Create a real persisted store for executor lifecycle tests."""
+    return JobStore(
+        clock=clock,
+        id_generator=id_generator,
+        event_bus=JobEventBus(),
+        repository=job_repository,
+    )
+
+
+class TestExecutorRecovery:
+    """A restart claims only one recoverable job and skips terminal work."""
+
+    def test_resume_claims_only_the_oldest_pending_job(
+        self,
+        clock: Any,
+        id_generator: Any,
+        job_repository: JobRepository,
+        tmp_path: Any,
+    ) -> None:
+        """Recovery must not launch two concurrent workers from a durable FIFO."""
+        job_store = make_durable_store(clock, id_generator, job_repository)
+        first = job_store.create("https://music.youtube.com/playlist?list=first")
+        second = job_store.create("https://music.youtube.com/playlist?list=second")
+        assert first is not None and second is not None
+        job_store.recover()
+        executor = RecordingStartExecutor(job_store=job_store, base_path=tmp_path)
+
+        resumed = executor.resume_pending_jobs()
+
+        assert resumed is not None
+        assert resumed.id == first[0].id
+        assert executor.started_job_ids == [first[0].id]
+        assert job_store.get(second[0].id).status == JobStatus.PENDING
+        assert job_store.pop_next_pending() is None
+
+    def test_resume_skips_completed_failed_and_cancelled_jobs(
+        self,
+        clock: Any,
+        id_generator: Any,
+        job_repository: JobRepository,
+        make_job: Any,
+        tmp_path: Any,
+    ) -> None:
+        """A restart must not revive any terminal status."""
+        for status in (JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.CANCELLED):
+            job_repository.create(make_job(id=status.value, status=status))
+        job_store = make_durable_store(clock, id_generator, job_repository)
+        executor = RecordingStartExecutor(job_store=job_store, base_path=tmp_path)
+
+        assert executor.resume_pending_jobs() is None
+        assert executor.started_job_ids == []
+
+
+@pytest.mark.enable_socket
+class TestExecutorGracefulShutdown:
+    """Graceful process shutdown preserves recoverable work and FIFO order."""
+
+    @pytest.mark.asyncio
+    async def test_shutdown_preserves_interrupted_job_and_does_not_handoff(
+        self,
+        clock: Any,
+        id_generator: Any,
+        job_repository: JobRepository,
+        tmp_path: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Shutdown cancellation leaves active work recoverable and queued work idle."""
+        job_store = make_durable_store(clock, id_generator, job_repository)
+        active = job_store.create("https://music.youtube.com/playlist?list=active")
+        pending = job_store.create("https://music.youtube.com/playlist?list=pending")
+        assert active is not None and pending is not None
+        sync_started = asyncio.Event()
+        permit_completion = asyncio.Event()
+        run_count = 0
+
+        async def controlled_to_thread(
+            _function: Any, *args: Any, **kwargs: Any
+        ) -> SyncResult:
+            """Keep the real executor lifecycle while replacing external work."""
+            del args, kwargs
+            nonlocal run_count
+            run_count += 1
+            if run_count == 1:
+                sync_started.set()
+                await permit_completion.wait()
+                raise RuntimeError("worker interrupted during shutdown")
+            return SyncResult(success=True)
+
+        monkeypatch.setattr(
+            "yubal_api.services.job_executor.asyncio.to_thread", controlled_to_thread
+        )
+        executor = JobExecutor(job_store=job_store, base_path=tmp_path)
+
+        executor.start_job(active[0])
+        await asyncio.wait_for(sync_started.wait(), timeout=1.0)
+        try:
+            executor.begin_shutdown()
+            permit_completion.set()
+
+            resumed_pending: Job | None = None
+            for _ in range(100):
+                resumed_pending = job_store.pop_next_pending()
+                if resumed_pending is not None:
+                    break
+                await asyncio.sleep(0.01)
+        finally:
+            permit_completion.set()
+            executor.cancel_all_jobs()
+            await asyncio.gather(*executor._background_tasks, return_exceptions=True)
+
+        assert resumed_pending is not None
+        assert resumed_pending.id == pending[0].id
+        assert job_repository.get(active[0].id).status == JobStatus.FETCHING_INFO
+
+    @pytest.mark.asyncio
+    async def test_shutdown_before_task_registration_skips_external_work(
+        self,
+        clock: Any,
+        id_generator: Any,
+        job_repository: JobRepository,
+        tmp_path: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A shutdown race cannot start work after its task has been scheduled."""
+        job_store = make_durable_store(clock, id_generator, job_repository)
+        active = job_store.create("https://music.youtube.com/playlist?list=active")
+        pending = job_store.create("https://music.youtube.com/playlist?list=pending")
+        assert active is not None and pending is not None
+        external_work_calls = 0
+
+        async def controlled_to_thread(
+            _function: Any, *args: Any, **kwargs: Any
+        ) -> SyncResult:
+            del args, kwargs
+            nonlocal external_work_calls
+            external_work_calls += 1
+            return SyncResult(success=True)
+
+        monkeypatch.setattr(
+            "yubal_api.services.job_executor.asyncio.to_thread", controlled_to_thread
+        )
+        executor = JobExecutor(job_store=job_store, base_path=tmp_path)
+
+        executor.start_job(active[0])
+        executor.begin_shutdown()
+        await asyncio.gather(*executor._background_tasks, return_exceptions=True)
+
+        assert external_work_calls == 0
+        resumed_active = job_store.pop_next_pending()
+        assert resumed_active is not None
+        assert resumed_active.id == active[0].id
+        assert job_store.get(pending[0].id).status == JobStatus.PENDING
+        assert job_store.pop_next_pending() is None
+
+    @pytest.mark.asyncio
+    async def test_shutdown_timeout_preserves_recoverable_job_status(
+        self,
+        clock: Any,
+        id_generator: Any,
+        job_repository: JobRepository,
+        tmp_path: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A timeout after process shutdown must not turn work into FAILED."""
+        job_store = make_durable_store(clock, id_generator, job_repository)
+        active = job_store.create("https://music.youtube.com/playlist?list=active")
+        pending = job_store.create("https://music.youtube.com/playlist?list=pending")
+        assert active is not None and pending is not None
+        sync_started = asyncio.Event()
+        never_finishes = asyncio.Event()
+
+        async def controlled_to_thread(
+            _function: Any, *args: Any, **kwargs: Any
+        ) -> SyncResult:
+            del args, kwargs
+            sync_started.set()
+            await never_finishes.wait()
+            return SyncResult(success=True)
+
+        monkeypatch.setattr(
+            "yubal_api.services.job_executor.asyncio.to_thread", controlled_to_thread
+        )
+        executor = JobExecutor(
+            job_store=job_store,
+            base_path=tmp_path,
+            job_timeout=0.01,
+        )
+
+        executor.start_job(active[0])
+        await asyncio.wait_for(sync_started.wait(), timeout=1.0)
+        executor.begin_shutdown()
+
+        await asyncio.gather(*executor._background_tasks, return_exceptions=True)
+        assert job_repository.get(active[0].id).status == JobStatus.FETCHING_INFO
+        job_store.recover()
+        resumed_active = job_store.pop_next_pending()
+
+        assert resumed_active is not None
+        assert resumed_active.id == active[0].id
+        assert job_store.get(pending[0].id).status == JobStatus.PENDING
 
 
 @pytest.mark.enable_socket

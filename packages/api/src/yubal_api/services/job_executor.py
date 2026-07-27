@@ -121,6 +121,8 @@ class JobExecutor:
         self._background_tasks: set[asyncio.Task[Any]] = set()
         # Map job_id -> CancelToken for cancellation support
         self._cancel_tokens: dict[str, CancelToken] = {}
+        # Graceful process shutdown must not advance the durable FIFO queue.
+        self._shutting_down = False
 
     def create_and_start_job(
         self,
@@ -172,6 +174,12 @@ class JobExecutor:
         Args:
             job: The job to start executing.
         """
+        if self._shutting_down:
+            # A scheduler callback can race with process teardown after claiming
+            # the slot.  Leave the durable row pending for next startup.
+            self._job_store.release_active(job.id)
+            return
+
         task = asyncio.create_task(
             self._run_job(
                 job.id,
@@ -184,6 +192,20 @@ class JobExecutor:
         )
         self._background_tasks.add(task)
         task.add_done_callback(self._background_tasks.discard)
+
+    def resume_pending_jobs(self) -> Job | None:
+        """Claim and launch the oldest recovered pending job, if any.
+
+        Startup calls this only after the durable store has normalized interrupted
+        work.  The store's active-slot claim keeps this operation serial even if
+        another caller attempts to start work at the same time.
+        """
+        if self._shutting_down:
+            return None
+        job = self._job_store.pop_next_pending()
+        if job is not None:
+            self.start_job(job)
+        return job
 
     def cancel_job(self, job_id: str) -> bool:
         """Signal cancellation for a running job.
@@ -217,6 +239,16 @@ class JobExecutor:
             token.cancel()
         return len(tokens)
 
+    def begin_shutdown(self) -> int:
+        """Cancel active task tokens without marking durable jobs cancelled.
+
+        User-requested cancellation is persisted by the jobs API.  Process
+        shutdown is different: interrupted work remains recoverable after the
+        next startup, and cleanup must not hand the worker slot to another job.
+        """
+        self._shutting_down = True
+        return self.cancel_all_jobs()
+
     async def _run_job(
         self,
         job_id: str,
@@ -231,7 +263,8 @@ class JobExecutor:
 
         try:
             # Check cancellation before starting (CancelToken is single source of truth)
-            if cancel_token.is_cancelled:
+            if self._shutting_down or cancel_token.is_cancelled:
+                cancel_token.cancel()
                 return
 
             async with asyncio.timeout(self._job_timeout):
@@ -340,12 +373,17 @@ class JobExecutor:
             logger.warning(
                 "Job %s timed out after %d seconds", job_id[:8], self._job_timeout
             )
+            preserve_for_recovery = self._shutting_down or cancel_token.is_cancelled
             cancel_token.cancel()
-            self._job_store.transition(job_id, JobStatus.FAILED)
+            if not preserve_for_recovery:
+                self._job_store.transition(job_id, JobStatus.FAILED)
 
         except Exception as e:
-            logger.exception("Job %s failed with error: %s", job_id[:8], e)
-            self._job_store.transition(job_id, JobStatus.FAILED)
+            if self._shutting_down or cancel_token.is_cancelled:
+                logger.info("Job %s interrupted during shutdown: %s", job_id[:8], e)
+            else:
+                logger.exception("Job %s failed with error: %s", job_id[:8], e)
+                self._job_store.transition(job_id, JobStatus.FAILED)
 
         finally:
             # Clean up .part files if job was cancelled
@@ -356,10 +394,11 @@ class JobExecutor:
 
             self._cancel_tokens.pop(job_id, None)
 
-            # Release active job slot AFTER cleanup, then start next
-            # This ensures no concurrent downloads
+            # Release active job slot AFTER cleanup.  A graceful process shutdown
+            # deliberately leaves the next durable job pending for startup.
             self._job_store.release_active(job_id)
-            self._start_next_pending()
+            if not self._shutting_down:
+                self._start_next_pending()
 
     @staticmethod
     def _step_to_status(step: ProgressStep) -> JobStatus:
