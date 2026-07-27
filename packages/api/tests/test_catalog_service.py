@@ -197,6 +197,43 @@ def test_failed_result_uses_canonical_id_and_preserves_previous_audio_facts(
     assert len(recorded.last_error) <= 500
 
 
+@pytest.mark.parametrize(
+    ("header", "secrets"),
+    [
+        ("Authorization: Basic basic-secret", ("basic-secret",)),
+        ("Authorization: Bearer bearer-secret", ("bearer-secret",)),
+        ("Authorization=Basic equals-secret", ("equals-secret",)),
+        (
+            "Cookie: SID=sid-secret; SAPISID=sapisid-secret",
+            ("sid-secret", "sapisid-secret"),
+        ),
+    ],
+)
+def test_failure_redaction_removes_header_credentials_but_keeps_next_line_context(
+    make_catalog_service: Callable[[Callable[[Path], AudioProperties]], CatalogService],
+    header: str,
+    secrets: tuple[str, ...],
+) -> None:
+    """Sanitized errors preserve useful diagnostics after a credential-bearing line."""
+    service = make_catalog_service(measured_audio)
+    track = metadata("source", atv_video_id="canonical")
+    service.replace_membership(SUBSCRIPTION_ID, [track])
+
+    service.record_result(
+        DownloadResult(
+            track=track,
+            status=DownloadStatus.FAILED,
+            error=f"HTTP 401\n{header}\nrequest_id=abc",
+        )
+    )
+
+    recorded = service.get("canonical")
+    assert recorded is not None
+    assert recorded.last_error is not None
+    assert "request_id=abc" in recorded.last_error
+    assert all(secret not in recorded.last_error for secret in secrets)
+
+
 def test_other_result_without_path_does_not_invent_a_download(
     make_catalog_service: Callable[[Callable[[Path], AudioProperties]], CatalogService],
 ) -> None:

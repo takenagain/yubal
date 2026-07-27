@@ -144,16 +144,20 @@ class CatalogService:
 
     @staticmethod
     def _sanitize_error(error: str | None) -> str:
-        normalized = " ".join((error or "unknown download error").split())
-        headers_redacted = re.sub(
-            r"(?i)\b(authorization|cookie)\s*:\s*.*",
-            lambda match: f"{match.group(1)}: [redacted]",
-            normalized,
+        header_pattern = re.compile(r"(?i)^\s*(authorization|cookie)\s*(?::|=)\s*.*$")
+        headers_redacted = "\n".join(
+            (
+                f"{match.group(1)}: [redacted]"
+                if (match := header_pattern.match(line))
+                else line
+            )
+            for line in (error or "unknown download error").splitlines()
         )
+        normalized = " ".join(headers_redacted.split())
         redacted = re.sub(
             r"(?i)\b(token|cookie|auth(?:orization)?)\s*(?:=|:)\s*"
             r"(?:bearer\s+)?[^\s,;]+",
             lambda match: f"{match.group(1)}=[redacted]",
-            headers_redacted,
+            normalized,
         )
         return redacted[:_ERROR_LIMIT]
