@@ -36,6 +36,14 @@ class CatalogBootstrapCapacityError(RuntimeError):
         return "Job queue is full while enqueuing catalog subscriptions"
 
 
+@dataclass(frozen=True, slots=True)
+class CatalogBootstrapResult:
+    """Jobs enqueued by one bootstrap and their aggregate reuse state."""
+
+    jobs: list[Job]
+    deduplicated: bool
+
+
 class CatalogBootstrap:
     """Enqueue every enabled subscription in the repository's stable order."""
 
@@ -47,12 +55,17 @@ class CatalogBootstrap:
         self._subscriptions = subscriptions
         self._executor = executor
 
-    def enqueue_all(self) -> list[Job]:
+    def enqueue_all(self) -> CatalogBootstrapResult:
         """Queue catalog jobs serially, surfacing partial queue capacity explicitly."""
         jobs: list[Job] = []
+        deduplicated: list[bool] = []
         for subscription in self._subscriptions.list(enabled=True):
             created = self._executor.create_catalog_job(subscription)
             if created is None:
                 raise CatalogBootstrapCapacityError(jobs, subscription.id)
             jobs.append(created.job)
-        return jobs
+            deduplicated.append(created.deduplicated)
+        return CatalogBootstrapResult(
+            jobs=jobs,
+            deduplicated=bool(deduplicated) and all(deduplicated),
+        )

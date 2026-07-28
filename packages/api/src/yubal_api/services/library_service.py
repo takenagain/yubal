@@ -3,6 +3,7 @@
 import re
 from collections import defaultdict
 from datetime import datetime
+from enum import StrEnum
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import cast
 from uuid import UUID
@@ -25,7 +26,10 @@ from yubal_api.schemas.library import (
     TrackPageResponse,
 )
 from yubal_api.schemas.status import LatestQualityStatus
-from yubal_api.services.catalog_bootstrap import CatalogBootstrap
+from yubal_api.services.catalog_bootstrap import (
+    CatalogBootstrap,
+    CatalogBootstrapResult,
+)
 from yubal_api.services.job_executor import JobExecutor
 from yubal_api.services.job_store import JobStore
 from yubal_api.services.protocols import JobCreateResult
@@ -35,7 +39,166 @@ _RUNNING = {
     JobStatus.DOWNLOADING,
     JobStatus.IMPORTING,
 }
-_ERROR_LIMIT = 500
+_ERROR_INPUT_LIMIT = 4_096
+_ERROR_SUMMARY_LIMIT = 80
+
+
+class _ErrorSummary(StrEnum):
+    """Fixed browser-visible categories for persisted diagnostic details."""
+
+    AUTHENTICATION = "Authentication or authorization failed."
+    RATE_LIMIT = "Request was rate limited."
+    TIMEOUT = "Operation timed out."
+    UNAVAILABLE = "Remote service or resource was unavailable."
+    UNSUPPORTED_MEDIA = "Unsupported media."
+    METADATA = "Metadata operation failed."
+    PROBE = "Media probe or quality analysis failed."
+    FILESYSTEM = "Filesystem or permission operation failed."
+    CANCELLATION = "Operation was cancelled."
+    NETWORK = "Network operation failed."
+    GENERIC = "Operation failed."
+
+
+_HTTP_STATUS_PATTERNS = (
+    re.compile(
+        r"\bhttp"
+        r"(?:/\d(?:\.\d)?|[\s_-]*(?:error|response|status(?:[\s_-]*code)?))?"
+        r"[\s:=-]*([1-5][0-9]{2})(?![0-9])",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:response[\s_-]*status|status(?:[\s_-]*code)?)"
+        r"[\s:=-]*([1-5][0-9]{2})(?![0-9])",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?<![0-9])([1-5][0-9]{2})(?![0-9])[\s_-]+"
+        r"(?:unauthorized|forbidden|not[\s_-]+found|"
+        r"too[\s_-]+many[\s_-]+requests|request[\s_-]+timeout|"
+        r"bad[\s_-]+gateway|service[\s_-]+unavailable|"
+        r"gateway[\s_-]+timeout)\b",
+        re.IGNORECASE,
+    ),
+)
+_STATUS_SUMMARIES = {
+    401: _ErrorSummary.AUTHENTICATION,
+    403: _ErrorSummary.AUTHENTICATION,
+    407: _ErrorSummary.AUTHENTICATION,
+    408: _ErrorSummary.TIMEOUT,
+    404: _ErrorSummary.UNAVAILABLE,
+    410: _ErrorSummary.UNAVAILABLE,
+    429: _ErrorSummary.RATE_LIMIT,
+    502: _ErrorSummary.UNAVAILABLE,
+    503: _ErrorSummary.UNAVAILABLE,
+    504: _ErrorSummary.TIMEOUT,
+}
+_CATEGORY_PATTERNS = (
+    (
+        _ErrorSummary.AUTHENTICATION,
+        re.compile(
+            r"(?<![a-z0-9])"
+            r"(?:auth(?:entication|orization)?|unauthorized|forbidden|"
+            r"credential|password|passwd|cookie|bearer|basic)"
+            r"(?![a-z0-9])|"
+            r"(?:api[_ -]?key|access[_ -]?token|client[_ -]?secret|"
+            r"set[_ -]?cookie)"
+        ),
+    ),
+    (
+        _ErrorSummary.RATE_LIMIT,
+        re.compile(
+            r"rate[_ -]?limit(?:ed|ing)?|too[\s_-]+many[\s_-]+requests|"
+            r"quota(?:[\s_-]+exceeded)?"
+        ),
+    ),
+    (
+        _ErrorSummary.TIMEOUT,
+        re.compile(
+            r"time[_ -]?out|timed[\s_-]+out|deadline[\s_-]+exceeded|"
+            r"deadlineerror"
+        ),
+    ),
+    (
+        _ErrorSummary.CANCELLATION,
+        re.compile(r"cancel(?:led|ed|lation)?|abort(?:ed|ing)?"),
+    ),
+    (
+        _ErrorSummary.UNSUPPORTED_MEDIA,
+        re.compile(r"unsupported|unrecognized[\s_-]+(?:media|codec|format)"),
+    ),
+    (
+        _ErrorSummary.PROBE,
+        re.compile(
+            r"ffprobe|(?<![a-z0-9])probe(?![a-z0-9])|"
+            r"quality[\s_-]+analysis|bitrate|sample[\s_-]+rate"
+        ),
+    ),
+    (
+        _ErrorSummary.METADATA,
+        re.compile(
+            r"metadata|id3|album[\s_-]+art|tag(?:ging|ger)?|"
+            r"catalog[\s_-]+extract"
+        ),
+    ),
+    (
+        _ErrorSummary.FILESYSTEM,
+        re.compile(
+            r"file[\s_-]*system|permission(?:error|[\s_-]+denied)?|"
+            r"filenotfounderror|file[\s_-]+not[\s_-]+found|"
+            r"no[\s_-]+such[\s_-]+file|directory|read[\s_-]*only|"
+            r"no[\s_-]+space[\s_-]+left|eacces|enospc|disk[\s_-]+full"
+        ),
+    ),
+    (
+        _ErrorSummary.UNAVAILABLE,
+        re.compile(
+            r"unavailable|not[\s_-]+found|no[\s_-]+longer[\s_-]+available|"
+            r"temporarily[\s_-]+unavailable|resource[\s_-]+missing"
+        ),
+    ),
+    (
+        _ErrorSummary.NETWORK,
+        re.compile(
+            r"network|connection|dns|socket|ssl|tls|certificate|"
+            r"host[\s_-]+unreachable|connectionreseterror"
+        ),
+    ),
+)
+
+
+def _extract_http_status(error: str) -> int | None:
+    """Return the first syntax-qualified HTTP status from bounded text."""
+    first: tuple[int, int] | None = None
+    for pattern in _HTTP_STATUS_PATTERNS:
+        match = pattern.search(error)
+        if match is None:
+            continue
+        status = int(match.group(1))
+        if 100 <= status <= 599 and (first is None or match.start() < first[0]):
+            first = (match.start(), status)
+    return None if first is None else first[1]
+
+
+def _classify_error(error: str, status: int | None) -> _ErrorSummary:
+    """Choose one deterministic fixed category without retaining input text."""
+    if status is not None and (summary := _STATUS_SUMMARIES.get(status)) is not None:
+        return summary
+    normalized = error.casefold()
+    for summary, pattern in _CATEGORY_PATTERNS:
+        if pattern.search(normalized) is not None:
+            return summary
+    return _ErrorSummary.GENERIC
+
+
+def _format_error_summary(
+    summary: _ErrorSummary,
+    status: int | None,
+) -> str:
+    """Render only an enum literal and an already validated HTTP status."""
+    visible = summary.value if status is None else f"{summary.value} (HTTP {status:d})"
+    if len(visible) > _ERROR_SUMMARY_LIMIT:
+        return _ErrorSummary.GENERIC.value
+    return visible
 
 
 class LibraryService:
@@ -174,7 +337,7 @@ class LibraryService:
             raise SubscriptionNotFoundError(subscription_id)
         return self._executor.create_catalog_job(subscription)
 
-    def enqueue_all_catalog(self) -> list[Job]:
+    def enqueue_all_catalog(self) -> CatalogBootstrapResult:
         """Queue enabled subscriptions through the serial catalog bootstrap."""
         return self._catalog_bootstrap.enqueue_all()
 
@@ -322,11 +485,7 @@ class LibraryService:
     def _sanitize_error(error: str | None) -> str | None:
         if error is None:
             return None
-        normalized = " ".join(error.split())
-        redacted = re.sub(
-            r"(?i)\b(token|cookie|auth(?:orization)?)\s*(?:=|:)\s*"
-            r"(?:bearer\s+)?[^\s,;]+",
-            lambda match: f"{match.group(1)}=[redacted]",
-            normalized,
-        )
-        return redacted[:_ERROR_LIMIT]
+        bounded = error[:_ERROR_INPUT_LIMIT]
+        status = _extract_http_status(bounded)
+        summary = _classify_error(bounded, status)
+        return _format_error_summary(summary, status)

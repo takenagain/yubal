@@ -2,7 +2,8 @@
 
 import asyncio
 import logging
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -30,6 +31,15 @@ PROGRESS_COMPLETE = 100.0
 DEFAULT_DRAIN_TIMEOUT_SECONDS = 30.0
 
 
+@dataclass(slots=True)
+class _WorkerDrainState:
+    """Distinguish a timeout-triggered token from prior user cancellation."""
+
+    cancelled_for_drain: bool = False
+    was_cancelled_before_drain: bool = False
+    completed_result: Any = None
+
+
 class CatalogEventSink(Protocol):
     """The narrow catalog event surface required by subscription job execution."""
 
@@ -39,13 +49,39 @@ class CatalogEventSink(Protocol):
 
     def record_result(self, result: DownloadResult) -> object: ...
 
+    def restore_intent(
+        self,
+        video_id: str,
+        *,
+        replace_existing: bool,
+    ) -> object: ...
+
+    def reconcile(self, video_id: str) -> object: ...
+
 
 class DirectTrackService(Protocol):
     """The narrow individual-track execution surface required by the queue."""
 
-    def download(self, video_id: str, cancel_token: CancelToken) -> object: ...
+    def download(
+        self,
+        video_id: str,
+        cancel_token: CancelToken,
+        *,
+        job_id: str | None = None,
+    ) -> object: ...
 
-    def redownload(self, video_id: str, cancel_token: CancelToken) -> object: ...
+    def redownload(
+        self,
+        video_id: str,
+        cancel_token: CancelToken,
+        *,
+        job_id: str | None = None,
+    ) -> object: ...
+
+    def recover_transactions(
+        self,
+        job_states: Mapping[str, tuple[JobStatus, str, bool]],
+    ) -> None: ...
 
 
 class JobExecutor:
@@ -238,25 +274,38 @@ class JobExecutor:
         Args:
             job: The job to start executing.
         """
+        if job.id in self._cancel_tokens:
+            logger.warning("Ignoring duplicate job dispatch: %s", job.id[:8])
+            return
+        if job.status is not JobStatus.PENDING:
+            self._job_store.release_active(job.id)
+            return
         if self._shutting_down:
             # A scheduler callback can race with process teardown after claiming
             # the slot.  Leave the durable row pending for next startup.
             self._job_store.release_active(job.id)
             return
 
-        task = asyncio.create_task(
-            self._run_job(
-                job.id,
-                job.url,
-                job.max_items,
-                job.subscription_id,
-                job.no_cache,
-                job.mode,
-                job.track_video_id,
-                job.replace_existing,
-            ),
-            name=f"job-{job.id[:8]}",  # Helpful for debugging
-        )
+        cancel_token = CancelToken()
+        self._cancel_tokens[job.id] = cancel_token
+        try:
+            task = asyncio.create_task(
+                self._run_job(
+                    job.id,
+                    job.url,
+                    job.max_items,
+                    job.subscription_id,
+                    job.no_cache,
+                    job.mode,
+                    job.track_video_id,
+                    job.replace_existing,
+                    cancel_token=cancel_token,
+                ),
+                name=f"job-{job.id[:8]}",  # Helpful for debugging
+            )
+        except BaseException:
+            self._cancel_tokens.pop(job.id, None)
+            raise
         self._background_tasks.add(task)
         task.add_done_callback(self._background_tasks.discard)
 
@@ -273,6 +322,43 @@ class JobExecutor:
         if job is not None:
             self.start_job(job)
         return job
+
+    def recover_track_transactions(self, jobs: Sequence[Job]) -> None:
+        """Resolve filesystem transactions against normalized durable jobs."""
+        service = self._track_download_service
+        if service is None:
+            return
+        service.recover_transactions(
+            {
+                job.id: (
+                    job.status,
+                    job.track_video_id,
+                    job.replace_existing,
+                )
+                for job in jobs
+                if job.track_video_id is not None
+            }
+        )
+
+    def reconcile_terminal_track_intents(self, jobs: Sequence[Job]) -> None:
+        """Replay each track's latest durable catalog intent in FIFO order."""
+        catalog = self._catalog_service
+        if catalog is None:
+            return
+
+        latest_by_track: dict[str, Job] = {}
+        for job in jobs:
+            if job.track_video_id is not None:
+                latest_by_track.pop(job.track_video_id, None)
+                latest_by_track[job.track_video_id] = job
+        for video_id, job in latest_by_track.items():
+            if job.status is JobStatus.PENDING:
+                catalog.restore_intent(
+                    video_id,
+                    replace_existing=job.replace_existing,
+                )
+            elif job.status.is_finished:
+                catalog.reconcile(video_id)
 
     def cancel_job(self, job_id: str) -> bool:
         """Signal cancellation for a running job.
@@ -294,6 +380,16 @@ class JobExecutor:
         token.cancel()
         logger.info("Job cancellation requested: %s", job_id[:8])
         return True
+
+    def reconcile_cancelled_track(self, video_id: str) -> None:
+        """Clear queued/replacing when cancellation happened before dispatch."""
+        catalog = self._catalog_service
+        if catalog is None:
+            return
+        try:
+            catalog.reconcile(video_id)
+        except Exception:
+            logger.exception("Could not reconcile cancelled individual-track intent")
 
     def cancel_all_jobs(self) -> int:
         """Cancel all running jobs. Used during shutdown.
@@ -354,41 +450,92 @@ class JobExecutor:
         mode: JobMode = JobMode.DOWNLOAD,
         track_video_id: str | None = None,
         replace_existing: bool = False,
+        *,
+        cancel_token: CancelToken | None = None,
     ) -> None:
         """Background task that runs the sync operation."""
-        cancel_token = CancelToken()
-        self._cancel_tokens[job_id] = cancel_token
+        registered_token = self._cancel_tokens.get(job_id)
+        if registered_token is not None:
+            if cancel_token is None or registered_token is not cancel_token:
+                logger.warning("Ignoring duplicate job task: %s", job_id[:8])
+                return
+        else:
+            cancel_token = cancel_token or CancelToken()
+            self._cancel_tokens[job_id] = cancel_token
+        assert cancel_token is not None
+        worker_drain = _WorkerDrainState()
+        pending_track_result: Any = None
 
         try:
-            # Check cancellation before starting (CancelToken is single source of truth)
-            if self._shutting_down or cancel_token.is_cancelled:
+            current = self._job_store.get(job_id)
+            if (
+                self._shutting_down
+                or cancel_token.is_cancelled
+                or current is None
+                or current.status is not JobStatus.PENDING
+            ):
                 cancel_token.cancel()
                 return
 
             async with asyncio.timeout(self._job_timeout):
-                self._job_store.transition(
+                fetching = self._job_store.transition(
                     job_id,
                     JobStatus.FETCHING_INFO,
                     started_at=datetime.now(UTC),
                 )
+                if fetching is None or fetching.status is not JobStatus.FETCHING_INFO:
+                    return
 
                 if track_video_id is not None:
                     track_service = self._track_download_service
                     if track_service is None:
                         raise RuntimeError("individual-track service is not configured")
-                    self._job_store.transition(job_id, JobStatus.DOWNLOADING)
+                    downloading = self._job_store.transition(
+                        job_id,
+                        JobStatus.DOWNLOADING,
+                    )
+                    if (
+                        downloading is None
+                        or downloading.status is not JobStatus.DOWNLOADING
+                    ):
+                        return
                     operation = (
                         track_service.redownload
                         if replace_existing
                         else track_service.download
                     )
-                    await asyncio.to_thread(operation, track_video_id, cancel_token)
-                    if not cancel_token.is_cancelled:
-                        self._job_store.transition(
+                    pending_track_result = await self._drainable_to_thread(
+                        cancel_token,
+                        worker_drain,
+                        operation,
+                        track_video_id,
+                        cancel_token,
+                        job_id=job_id,
+                    )
+                    if cancel_token.is_cancelled:
+                        durable_result = self._job_store.get(job_id)
+                    else:
+                        durable_result = self._job_store.transition(
                             job_id,
                             JobStatus.COMPLETED,
                             progress=PROGRESS_COMPLETE,
                         )
+                    if (
+                        durable_result is not None
+                        and durable_result.status is JobStatus.COMPLETED
+                    ):
+                        await self._resolve_track_result(
+                            pending_track_result,
+                            finalize=True,
+                            cancel_token=cancel_token,
+                        )
+                    else:
+                        await self._resolve_track_result(
+                            pending_track_result,
+                            finalize=False,
+                            cancel_token=cancel_token,
+                        )
+                    pending_track_result = None
                     return
 
                 # Create progress callback that updates job store
@@ -466,7 +613,9 @@ class JobExecutor:
                     run_kwargs["callbacks"] = callbacks
                 if mode is JobMode.CATALOG:
                     run_kwargs["metadata_only"] = True
-                result = await asyncio.to_thread(
+                result = await self._drainable_to_thread(
+                    cancel_token,
+                    worker_drain,
                     sync_service.run,
                     url,
                     on_progress,
@@ -510,9 +659,13 @@ class JobExecutor:
 
         except TimeoutError:
             logger.warning(
-                "Job %s timed out after %d seconds", job_id[:8], self._job_timeout
+                "Job %s timed out after %g seconds", job_id[:8], self._job_timeout
             )
-            preserve_for_recovery = self._shutting_down or cancel_token.is_cancelled
+            preserve_for_recovery = (
+                self._shutting_down
+                or worker_drain.was_cancelled_before_drain
+                or (not worker_drain.cancelled_for_drain and cancel_token.is_cancelled)
+            )
             cancel_token.cancel()
             if not preserve_for_recovery:
                 self._job_store.transition(job_id, JobStatus.FAILED)
@@ -525,19 +678,90 @@ class JobExecutor:
                 self._job_store.transition(job_id, JobStatus.FAILED)
 
         finally:
+            late_track_result = pending_track_result or worker_drain.completed_result
+            if late_track_result is not None:
+                try:
+                    await self._resolve_track_result(
+                        late_track_result,
+                        finalize=False,
+                        cancel_token=cancel_token,
+                    )
+                except BaseException:
+                    logger.exception(
+                        "Could not abort unresolved individual-track install"
+                    )
+
             # Clean up .part files if job was cancelled
             if cancel_token.is_cancelled:
                 cleaned = cleanup_part_files(self._base_path)
                 if cleaned:
                     logger.info("Cleaned up %d partial download(s)", cleaned)
 
-            self._cancel_tokens.pop(job_id, None)
+            if self._cancel_tokens.get(job_id) is cancel_token:
+                self._cancel_tokens.pop(job_id, None)
 
             # Release active job slot AFTER cleanup.  A graceful process shutdown
             # deliberately leaves the next durable job pending for startup.
             self._job_store.release_active(job_id)
             if not self._shutting_down:
                 self._start_next_pending()
+
+    @staticmethod
+    async def _drainable_to_thread(
+        cancel_token: CancelToken,
+        drain_state: _WorkerDrainState,
+        function: Callable[..., Any],
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        """Run blocking work without letting task cancellation orphan its thread.
+
+        ``asyncio.timeout`` cancels the awaiting task, but Python cannot terminate a
+        thread that is already running.  Shielding an explicit worker task lets the
+        executor set Yubal's cooperative token and then join the real worker before
+        the serial queue slot is released.
+        """
+        worker = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
+        try:
+            return await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            drain_state.was_cancelled_before_drain = cancel_token.is_cancelled
+            drain_state.cancelled_for_drain = True
+            cancel_token.cancel()
+            while not worker.done():
+                try:
+                    await asyncio.shield(worker)
+                except asyncio.CancelledError:
+                    # Repeated task cancellation still cannot release the serial slot
+                    # while blocking work is alive.
+                    cancel_token.cancel()
+                except BaseException:
+                    break
+            if worker.done() and not worker.cancelled():
+                try:
+                    drain_state.completed_result = worker.result()
+                except BaseException:
+                    # Timeout/cancellation remains the lifecycle result. Retrieving the
+                    # exception here also prevents an unobserved-task warning.
+                    pass
+            raise
+
+    async def _resolve_track_result(
+        self,
+        result: Any,
+        *,
+        finalize: bool,
+        cancel_token: CancelToken,
+    ) -> None:
+        """Drain one filesystem commit/abort action despite task cancellation."""
+        action = getattr(result, "finalize" if finalize else "abort", None)
+        if not callable(action):
+            return
+        await self._drainable_to_thread(
+            cancel_token,
+            _WorkerDrainState(),
+            action,
+        )
 
     @staticmethod
     def _step_to_status(step: ProgressStep) -> JobStatus:

@@ -365,6 +365,87 @@ def test_probe_failure_keeps_successful_path_with_unknown_quality(
     ) == (None, None, None, None)
 
 
+@pytest.mark.parametrize(
+    ("output_path", "create_file", "expected_status"),
+    [
+        ("Artist/missing.opus", False, "queued"),
+        ("Artist/present.opus", True, "replacing"),
+    ],
+)
+def test_restore_replacement_intent_uses_trusted_current_file_availability(
+    make_catalog_service: Callable[[Callable[[Path], AudioProperties]], CatalogService],
+    catalog_repository: TrackRepository,
+    tmp_path: Path,
+    output_path: str,
+    create_file: bool,
+    expected_status: str,
+) -> None:
+    """A stale persisted path cannot turn recovered work into a replacement."""
+    service = make_catalog_service(measured_audio)
+    service.replace_membership(
+        SUBSCRIPTION_ID,
+        [metadata("source", atv_video_id="canonical")],
+    )
+    catalog_repository.update_download_result(
+        "canonical",
+        status="downloaded",
+        output_path=output_path,
+        last_error="stale transient error",
+    )
+    if create_file:
+        output = tmp_path / "library" / output_path
+        output.parent.mkdir(parents=True)
+        output.write_bytes(b"audio")
+
+    restored = service.restore_intent("canonical", replace_existing=True)
+
+    assert restored.download_status == expected_status
+    assert restored.last_error is None
+
+
+@pytest.mark.parametrize(
+    ("output_path", "create_file", "expected_status"),
+    [
+        (None, False, "unknown"),
+        ("Artist/missing.opus", False, "missing"),
+        ("Artist/present.opus", True, "downloaded"),
+    ],
+)
+def test_reconcile_transient_status_from_trusted_current_filesystem(
+    make_catalog_service: Callable[[Callable[[Path], AudioProperties]], CatalogService],
+    catalog_repository: TrackRepository,
+    tmp_path: Path,
+    output_path: str | None,
+    create_file: bool,
+    expected_status: str,
+) -> None:
+    """Cancellation derives stable state from local facts, not queue intent."""
+    service = make_catalog_service(measured_audio)
+    service.replace_membership(
+        SUBSCRIPTION_ID,
+        [metadata("source", atv_video_id="canonical")],
+    )
+    catalog_repository.update_download_result(
+        "canonical",
+        status="replacing" if output_path else "queued",
+        output_path=output_path,
+        last_error="stale transient error",
+    )
+    if create_file:
+        assert output_path is not None
+        output = tmp_path / "library" / output_path
+        output.parent.mkdir(parents=True)
+        output.write_bytes(b"audio")
+
+    reconciled = service.reconcile("canonical")
+
+    assert reconciled.download_status == expected_status
+    assert reconciled.last_error is None
+    if expected_status == "downloaded":
+        assert reconciled.codec == "opus"
+        assert reconciled.bitrate_kbps == 192.4
+
+
 @pytest.mark.parametrize("kind", ["missing", "directory"])
 def test_probe_existing_rejects_non_files_without_losing_prior_catalog_facts(
     make_catalog_service: Callable[[Callable[[Path], AudioProperties]], CatalogService],

@@ -25,11 +25,36 @@ class StartupStore:
 class StartupExecutor:
     """Controlled executor boundary that requires recovery first."""
 
-    def __init__(self, events: list[str]) -> None:
+    def __init__(
+        self,
+        events: list[str],
+        failure_phase: str | None = None,
+    ) -> None:
         self._events = events
+        self._failure_phase = failure_phase
+        self._recovered: list[object] | None = None
+
+    def recover_track_transactions(self, recovered: list[object]) -> None:
+        assert recovered == []
+        assert self._events == ["recover"]
+        self._recovered = recovered
+        self._events.append("track_transactions")
+        if self._failure_phase == "track_transactions":
+            raise RuntimeError("track transaction recovery failed")
+
+    def reconcile_terminal_track_intents(self, recovered: list[object]) -> None:
+        assert recovered is self._recovered
+        assert self._events == ["recover", "track_transactions"]
+        self._events.append("catalog_reconcile")
+        if self._failure_phase == "catalog_reconcile":
+            raise RuntimeError("catalog reconciliation failed")
 
     def resume_pending_jobs(self) -> None:
-        assert self._events == ["recover"]
+        assert self._events == [
+            "recover",
+            "track_transactions",
+            "catalog_reconcile",
+        ]
         self._events.append("resume")
 
     def begin_shutdown(self) -> int:
@@ -49,7 +74,12 @@ class StartupScheduler:
         self.started = False
 
     def start(self) -> None:
-        assert self._events == ["recover", "resume"]
+        assert self._events == [
+            "recover",
+            "track_transactions",
+            "catalog_reconcile",
+            "resume",
+        ]
         self._events.append("scheduler_start")
         self.started = True
 
@@ -63,6 +93,8 @@ class ShutdownOrderedScheduler(StartupScheduler):
     async def stop(self) -> None:
         assert self._events == [
             "recover",
+            "track_transactions",
+            "catalog_reconcile",
             "resume",
             "scheduler_start",
             "executor_shutdown",
@@ -150,7 +182,13 @@ async def test_lifespan_recovers_and_claims_before_starting_scheduler(
     monkeypatch.setattr(app_module, "suppress_logging", lambda: None)
 
     async with app_module.lifespan(FastAPI()):
-        assert events == ["recover", "resume", "scheduler_start"]
+        assert events == [
+            "recover",
+            "track_transactions",
+            "catalog_reconcile",
+            "resume",
+            "scheduler_start",
+        ]
 
 
 @pytest.mark.enable_socket
@@ -197,6 +235,72 @@ async def test_lifespan_does_not_start_scheduler_when_recovery_fails(
 
 @pytest.mark.enable_socket
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure_phase", "message", "startup_events"),
+    [
+        (
+            "track_transactions",
+            "track transaction recovery failed",
+            ["recover", "track_transactions"],
+        ),
+        (
+            "catalog_reconcile",
+            "catalog reconciliation failed",
+            ["recover", "track_transactions", "catalog_reconcile"],
+        ),
+    ],
+)
+async def test_lifespan_stops_before_resume_when_track_repair_fails(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    failure_phase: str,
+    message: str,
+    startup_events: list[str],
+) -> None:
+    """Unsafe filesystem or catalog recovery prevents worker dispatch."""
+    monkeypatch.setenv("YUBAL_ROOT", str(tmp_path))
+    from yubal_api.settings import get_settings
+
+    get_settings.cache_clear()
+    from yubal_api.api import app as app_module
+
+    events: list[str] = []
+    scheduler = StartupScheduler(events)
+    executor = StartupExecutor(events, failure_phase)
+    services = SimpleNamespace(
+        job_store=StartupStore(events),
+        job_executor=executor,
+        scheduler=scheduler,
+        shutdown_coordinator=SimpleNamespace(begin_shutdown=executor.begin_shutdown),
+        close=lambda: events.append("close"),
+    )
+    settings = SimpleNamespace(
+        db_path=tmp_path / "yubal.db",
+        data=tmp_path / "music",
+        temp=tmp_path / "tmp",
+    )
+    monkeypatch.setattr(app_module, "get_settings", lambda: settings)
+    monkeypatch.setattr(app_module, "run_migrations", lambda: None)
+    monkeypatch.setattr(app_module, "create_db_engine", lambda _path: object())
+    monkeypatch.setattr(app_module, "SubscriptionRepository", lambda _engine: object())
+    monkeypatch.setattr(app_module, "JobRepository", lambda _engine: object())
+    monkeypatch.setattr(app_module, "create_services", lambda *_args: services)
+
+    with pytest.raises(RuntimeError, match=message):
+        async with app_module.lifespan(FastAPI()):
+            pass
+
+    assert events == [
+        *startup_events,
+        "executor_shutdown",
+        "drain",
+        "close",
+    ]
+    assert scheduler.started is False
+
+
+@pytest.mark.enable_socket
+@pytest.mark.asyncio
 async def test_lifespan_enters_executor_shutdown_before_waiting_for_scheduler(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -236,6 +340,8 @@ async def test_lifespan_enters_executor_shutdown_before_waiting_for_scheduler(
 
     assert events == [
         "recover",
+        "track_transactions",
+        "catalog_reconcile",
         "resume",
         "scheduler_start",
         "executor_shutdown",
@@ -285,6 +391,8 @@ async def test_lifespan_cancels_recovered_worker_when_scheduler_start_fails(
 
     assert events == [
         "recover",
+        "track_transactions",
+        "catalog_reconcile",
         "resume",
         "scheduler_start",
         "executor_shutdown",
@@ -341,6 +449,8 @@ async def test_lifespan_drains_recovered_worker_before_closing_after_start_failu
 
     assert events == [
         "recover",
+        "track_transactions",
+        "catalog_reconcile",
         "resume",
         "scheduler_start",
         "executor_shutdown",
@@ -396,6 +506,8 @@ async def test_lifespan_preserves_start_error_when_cleanup_is_cancelled(
 
     assert events == [
         "recover",
+        "track_transactions",
+        "catalog_reconcile",
         "resume",
         "scheduler_start",
         "executor_shutdown",

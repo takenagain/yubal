@@ -366,7 +366,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     try:
         # Recovery is deliberately complete before scheduler work can enqueue a
         # competing job.  resume_pending_jobs claims one durable FIFO slot.
-        services.job_store.recover()
+        recovered = services.job_store.recover()
+        services.job_executor.recover_track_transactions(recovered)
+        services.job_executor.reconcile_terminal_track_intents(recovered)
         services.job_executor.resume_pending_jobs()
 
         # Start scheduler

@@ -6,11 +6,13 @@ test suite, which prevents a route test from starting external media/network
 work.
 """
 
+import hashlib
+import time
 from collections.abc import Callable, Generator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, SupportsIndex
 from uuid import UUID
 
 import pytest
@@ -25,8 +27,12 @@ from yubal_api.db.track import TrackRecord
 from yubal_api.db.track_repository import CatalogTrack, TrackRepository
 from yubal_api.domain.enums import JobStatus
 from yubal_api.domain.job import ContentInfo
+from yubal_api.services.catalog_bootstrap import CatalogBootstrap
 from yubal_api.services.catalog_service import CatalogService
+from yubal_api.services.job_executor import JobExecutor
 from yubal_api.services.job_store import JobStore
+from yubal_api.services.library_service import LibraryService
+from yubal_api.services.sync_service import SyncResult, SyncService
 from yubal_api.settings import get_settings
 
 pytestmark = pytest.mark.enable_socket
@@ -457,6 +463,251 @@ def test_track_response_hides_storage_paths_and_exposes_local_availability(
     assert str(library_api.data) not in response.text
 
 
+def _browser_last_error(
+    library_api: LibraryAPI,
+    unsafe_error: str,
+) -> tuple[str, str]:
+    """Project one persisted diagnostic through the real browser API boundary."""
+    library_api.tracks.update_download_result(
+        FAILED_VIDEO,
+        status="failed",
+        last_error=unsafe_error,
+    )
+
+    response = library_api.client.get(
+        f"/api/subscriptions/{library_api.subscription_id}/tracks"
+    )
+
+    assert response.status_code == 200
+    item = next(
+        item for item in response.json()["items"] if item["video_id"] == FAILED_VIDEO
+    )
+    visible_error = item["last_error"]
+    assert isinstance(visible_error, str)
+    return visible_error, response.text
+
+
+@pytest.mark.parametrize(
+    ("unsafe_error", "expected_summary", "sentinels"),
+    [
+        (
+            "authentication request failed: "
+            "auth=ZX_AUTH_VALUE; db_password=ZX_DB_PASSWORD; "
+            "openai_api_key=ZX_OPENAI_KEY; apiKey=ZX_API_KEY; "
+            "accessToken=ZX_ACCESS_TOKEN; clientSecret=ZX_CLIENT_SECRET",
+            "Authentication or authorization failed.",
+            (
+                "ZX_AUTH_VALUE",
+                "ZX_DB_PASSWORD",
+                "ZX_OPENAI_KEY",
+                "ZX_API_KEY",
+                "ZX_ACCESS_TOKEN",
+                "ZX_CLIENT_SECRET",
+            ),
+        ),
+        (
+            "Cookie: SID=ZX_COOKIE_PRIMARY; SAPISID=ZX_COOKIE_SECONDARY\r\n"
+            "Set-Cookie: session=ZX_SET_COOKIE_PRIMARY; "
+            "csrf=ZX_SET_COOKIE_SECONDARY",
+            "Authentication or authorization failed.",
+            (
+                "ZX_COOKIE_PRIMARY",
+                "ZX_COOKIE_SECONDARY",
+                "ZX_SET_COOKIE_PRIMARY",
+                "ZX_SET_COOKIE_SECONDARY",
+            ),
+        ),
+        (
+            "authentication headers={'Authorization\": "
+            '"Basic ZX_BASIC_MIXED", '
+            r"\"Proxy-Authorization\": \"Bearer ZX_BEARER_ESCAPED\", "
+            '"clientSecret": "ZX_UNCLOSED_SECRET',
+            "Authentication or authorization failed.",
+            (
+                "ZX_BASIC_MIXED",
+                "ZX_BEARER_ESCAPED",
+                "ZX_UNCLOSED_SECRET",
+            ),
+        ),
+        (
+            "Authorization:\r\n Bearer\r\n ZX_FOLDED_AUTH\r\n"
+            "Cookie:\n SID=ZX_FOLDED_COOKIE",
+            "Authentication or authorization failed.",
+            ("ZX_FOLDED_AUTH", "ZX_FOLDED_COOKIE"),
+        ),
+        (
+            "operation failed; "
+            "aBrandNewOpaqueField=ZX_ARBITRARY_ONE; "
+            "x_future_material:ZX_ARBITRARY_TWO",
+            "Operation failed.",
+            ("ZX_ARBITRARY_ONE", "ZX_ARBITRARY_TWO"),
+        ),
+        (
+            "filesystem failure at "
+            "/srv/Miles O'Brien, Live; Deluxe/ZX_UNIX_PATH.opus; "
+            r"C:\Users\Alice Smith\Bob's Mix, Live; "
+            r"Deluxe\ZX_WINDOWS_PATH.opus; "
+            r"\\media-server\Shared Music\Bob's Mix, Live; "
+            r"Deluxe\ZX_UNC_PATH.opus; "
+            "file:///srv/Shared Music/Bob's Mix, Live; "
+            "Deluxe/ZX_FILE_PATH.opus",
+            "Filesystem or permission operation failed.",
+            (
+                "ZX_UNIX_PATH",
+                "ZX_WINDOWS_PATH",
+                "ZX_UNC_PATH",
+                "ZX_FILE_PATH",
+            ),
+        ),
+        (
+            "network request failed: "
+            "https://example.invalid/ZX_URL_PATH?opaque=ZX_URL_QUERY and "
+            "https://example.invalid//watch/ZX_DOUBLE_SLASH_URL",
+            "Network operation failed.",
+            (
+                "ZX_URL_PATH",
+                "ZX_URL_QUERY",
+                "ZX_DOUBLE_SLASH_URL",
+            ),
+        ),
+    ],
+)
+def test_track_response_exposes_only_allowlisted_diagnostic_summaries(
+    library_api: LibraryAPI,
+    unsafe_error: str,
+    expected_summary: str,
+    sentinels: tuple[str, ...],
+) -> None:
+    """New credential syntax and path delimiters must never bypass projection."""
+    visible_error, response_text = _browser_last_error(library_api, unsafe_error)
+
+    assert visible_error == expected_summary
+    assert len(visible_error) <= 80
+    for sentinel in sentinels:
+        assert sentinel not in response_text
+        digest = hashlib.sha256(sentinel.encode()).hexdigest()
+        assert digest not in response_text
+
+
+@pytest.mark.parametrize(
+    ("unsafe_error", "expected_summary", "sentinel"),
+    [
+        (
+            "download timed out while waiting for ZX_TIMEOUT",
+            "Operation timed out.",
+            "ZX_TIMEOUT",
+        ),
+        (
+            "HTTP 429 Too Many Requests ZX_RATE_LIMIT",
+            "Request was rate limited. (HTTP 429)",
+            "ZX_RATE_LIMIT",
+        ),
+        (
+            "HTTP 401 Unauthorized ZX_AUTH_401",
+            "Authentication or authorization failed. (HTTP 401)",
+            "ZX_AUTH_401",
+        ),
+        (
+            "HTTP 403 Forbidden ZX_AUTH_403",
+            "Authentication or authorization failed. (HTTP 403)",
+            "ZX_AUTH_403",
+        ),
+        (
+            "HTTP 404 Not Found ZX_UNAVAILABLE",
+            "Remote service or resource was unavailable. (HTTP 404)",
+            "ZX_UNAVAILABLE",
+        ),
+        (
+            "unsupported audio media format ZX_UNSUPPORTED",
+            "Unsupported media.",
+            "ZX_UNSUPPORTED",
+        ),
+        (
+            "metadata extraction failed ZX_METADATA",
+            "Metadata operation failed.",
+            "ZX_METADATA",
+        ),
+        (
+            "ffprobe quality analysis failed ZX_PROBE",
+            "Media probe or quality analysis failed.",
+            "ZX_PROBE",
+        ),
+        (
+            "filesystem PermissionError reading /tmp/ZX_FILESYSTEM",
+            "Filesystem or permission operation failed.",
+            "ZX_FILESYSTEM",
+        ),
+        (
+            "operation was cancelled ZX_CANCELLED",
+            "Operation was cancelled.",
+            "ZX_CANCELLED",
+        ),
+        (
+            "DNS network connection failed ZX_NETWORK",
+            "Network operation failed.",
+            "ZX_NETWORK",
+        ),
+        (
+            "HTTP 429 Unauthorized timeout ZX_STATUS_PRIORITY",
+            "Request was rate limited. (HTTP 429)",
+            "ZX_STATUS_PRIORITY",
+        ),
+        (
+            "benign unknown diagnostic ZX_BENIGN_UNKNOWN",
+            "Operation failed.",
+            "ZX_BENIGN_UNKNOWN",
+        ),
+    ],
+)
+def test_track_response_preserves_only_fixed_useful_error_categories(
+    library_api: LibraryAPI,
+    unsafe_error: str,
+    expected_summary: str,
+    sentinel: str,
+) -> None:
+    """Known failure classes stay useful without echoing diagnostic details."""
+    visible_error, response_text = _browser_last_error(library_api, unsafe_error)
+
+    assert visible_error == expected_summary
+    assert sentinel not in response_text
+
+
+def test_error_summary_bounds_raw_input_before_classification() -> None:
+    """Classification must slice hostile diagnostics before all text analysis."""
+    slice_stops: list[int] = []
+
+    class SliceObservedString(str):
+        def __getitem__(
+            self,
+            key: "SupportsIndex | slice[SupportsIndex | None]",
+        ) -> str:
+            if isinstance(key, slice) and key.stop is not None:
+                slice_stops.append(int(key.stop))
+            return super().__getitem__(key)
+
+    raw_error = SliceObservedString("ZX_MILLION_DIRECT" + "." * 999_983)
+
+    visible_error = LibraryService._sanitize_error(raw_error)
+
+    assert slice_stops
+    assert slice_stops == [4_096]
+    assert visible_error == "Operation failed."
+    assert "ZX_MILLION_DIRECT" not in visible_error
+
+
+def test_track_response_does_not_echo_a_million_character_diagnostic(
+    library_api: LibraryAPI,
+) -> None:
+    """A very large persisted value must still cross the route as one safe literal."""
+    sentinel = "ZX_MILLION_ROUTE"
+    unsafe_error = sentinel + "." * (1_000_000 - len(sentinel))
+
+    visible_error, response_text = _browser_last_error(library_api, unsafe_error)
+
+    assert visible_error == "Operation failed."
+    assert sentinel not in response_text
+
+
 @pytest.mark.parametrize("unsafe_kind", ["directory", "escape", "symlink"])
 def test_effective_projection_rejects_non_regular_or_escaping_targets(
     library_api: LibraryAPI,
@@ -723,6 +974,99 @@ def test_per_subscription_catalog_refresh_returns_a_durable_job(
     assert persisted.mode == "catalog"
 
 
+@pytest.mark.parametrize(
+    ("path", "expected_job_count"),
+    [
+        ("/api/subscriptions/catalog", 2),
+        (f"/api/subscriptions/{UUID(int=101)}/catalog", 1),
+        (
+            f"/api/subscriptions/{UUID(int=101)}/tracks/{MISSING_VIDEO}/download",
+            1,
+        ),
+        (
+            f"/api/subscriptions/{UUID(int=101)}/tracks/{HIGH_VIDEO}/redownload",
+            1,
+        ),
+    ],
+)
+def test_idle_library_enqueue_starts_on_the_production_executor_event_loop(
+    library_api: LibraryAPI,
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    expected_job_count: int,
+) -> None:
+    """An idle API enqueue must create and finish real executor background tasks."""
+
+    class SuccessfulTrackOperations:
+        def download(
+            self,
+            video_id: str,
+            cancel_token: Any,
+            *,
+            job_id: str | None = None,
+        ) -> object:
+            assert job_id is not None
+            del video_id, cancel_token
+            return object()
+
+        def redownload(
+            self,
+            video_id: str,
+            cancel_token: Any,
+            *,
+            job_id: str | None = None,
+        ) -> object:
+            assert job_id is not None
+            del video_id, cancel_token
+            return object()
+
+        def recover_transactions(self, job_states: Any) -> None:
+            del job_states
+
+    monkeypatch.setattr(
+        SyncService,
+        "run",
+        lambda *_args, **_kwargs: SyncResult(success=True),
+    )
+    services = library_api.app.state.services
+    executor = JobExecutor(
+        job_store=services.job_store,
+        base_path=library_api.data,
+        track_download_service=SuccessfulTrackOperations(),
+    )
+    subscriptions = SubscriptionRepository(library_api.engine)
+    bootstrap = CatalogBootstrap(subscriptions, executor)
+    services.job_executor = executor
+    services.catalog_bootstrap = bootstrap
+    services.library_service = LibraryService(
+        subscriptions,
+        library_api.tracks,
+        services.job_store,
+        executor,
+        bootstrap,
+        library_api.data,
+    )
+    services.shutdown_coordinator.set_job_executor(executor)
+
+    response = library_api.client.post(path)
+
+    assert response.status_code == 202
+    body = response.json()
+    job_ids = body.get("job_ids", [body.get("job_id")])
+    assert len(job_ids) == expected_job_count
+    deadline = time.monotonic() + 2
+    persisted = [services.job_store.get(job_id) for job_id in job_ids]
+    while (
+        any(job is None or not job.status.is_finished for job in persisted)
+        and time.monotonic() < deadline
+    ):
+        time.sleep(0.01)
+        persisted = [services.job_store.get(job_id) for job_id in job_ids]
+    assert all(
+        job is not None and job.status is JobStatus.COMPLETED for job in persisted
+    )
+
+
 def test_static_catalog_route_precedes_dynamic_subscription_route(
     library_api: LibraryAPI,
 ) -> None:
@@ -733,6 +1077,22 @@ def test_static_catalog_route_precedes_dynamic_subscription_route(
     body = response.json()
     assert len(body["job_ids"]) == 2
     assert body["deduplicated"] is False
+
+
+def test_global_catalog_repeat_click_reports_aggregate_deduplication(
+    library_api: LibraryAPI,
+) -> None:
+    """Every reused catalog job makes the repeated bulk action deduplicated."""
+    first = library_api.client.post("/api/subscriptions/catalog")
+    second = library_api.client.post("/api/subscriptions/catalog")
+
+    assert first.status_code == 202
+    assert first.json()["deduplicated"] is False
+    assert second.status_code == 202
+    assert second.json() == {
+        "job_ids": first.json()["job_ids"],
+        "deduplicated": True,
+    }
 
 
 def test_global_catalog_capacity_error_reports_already_enqueued_work(

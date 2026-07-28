@@ -90,6 +90,10 @@ class JobExecutionStore(Protocol):
         """Update job status atomically."""
         ...
 
+    def get(self, job_id: str) -> Job | None:
+        """Return the current durable-backed in-memory job state."""
+        ...
+
     def pop_next_pending(self) -> Job | None:
         """Get and activate the next pending job."""
         ...

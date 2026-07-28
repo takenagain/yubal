@@ -28,18 +28,18 @@ router = APIRouter(prefix="/subscriptions", tags=["library"])
     response_model=CatalogBootstrapResponse,
     status_code=status.HTTP_202_ACCEPTED,
 )
-def catalog_all(service: LibraryServiceDep) -> CatalogBootstrapResponse:
+async def catalog_all(service: LibraryServiceDep) -> CatalogBootstrapResponse:
     """Queue metadata-only refreshes for every enabled subscription."""
     try:
-        jobs = service.enqueue_all_catalog()
+        result = service.enqueue_all_catalog()
     except CatalogBootstrapCapacityError as exc:
         raise CatalogQueueFullError(
             [job.id for job in exc.enqueued_jobs],
             exc.subscription_id,
         ) from exc
     return CatalogBootstrapResponse(
-        job_ids=[job.id for job in jobs],
-        deduplicated=False,
+        job_ids=[job.id for job in result.jobs],
+        deduplicated=result.deduplicated,
     )
 
 
@@ -84,7 +84,7 @@ def list_subscription_tracks(
     response_model=JobActionResponse,
     status_code=status.HTTP_202_ACCEPTED,
 )
-def catalog_subscription(
+async def catalog_subscription(
     subscription_id: UUID,
     service: LibraryServiceDep,
 ) -> JobActionResponse:
@@ -123,7 +123,7 @@ def _enqueue_track(
     response_model=JobActionResponse,
     status_code=status.HTTP_202_ACCEPTED,
 )
-def download_track(
+async def download_track(
     subscription_id: UUID,
     video_id: str,
     service: LibraryServiceDep,
@@ -142,7 +142,7 @@ def download_track(
     response_model=JobActionResponse,
     status_code=status.HTTP_202_ACCEPTED,
 )
-def redownload_track(
+async def redownload_track(
     subscription_id: UUID,
     video_id: str,
     service: LibraryServiceDep,

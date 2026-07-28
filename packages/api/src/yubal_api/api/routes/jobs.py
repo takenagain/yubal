@@ -91,11 +91,13 @@ async def cancel_job(
         raise JobConflictError("Job already finished", job_id=job_id)
 
     # Signal cancellation via cancel token if job is running
-    job_executor.cancel_job(job_id)
+    was_running = job_executor.cancel_job(job_id)
 
     success = job_store.cancel(job_id)
     if not success:
         raise JobConflictError("Could not cancel job", job_id=job_id)
+    if not was_running and job.track_video_id is not None:
+        job_executor.reconcile_cancelled_track(job.track_video_id)
 
     return CancelJobResponse()
 

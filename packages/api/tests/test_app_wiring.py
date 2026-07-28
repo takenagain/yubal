@@ -37,6 +37,8 @@ async def test_lifespan_builds_job_repository_from_the_shared_engine(
         shutdown_coordinator=MagicMock(),
         close=MagicMock(),
     )
+    recovered_jobs: list[object] = []
+    services.job_store.recover.return_value = recovered_jobs
     create_services = MagicMock(return_value=services)
 
     monkeypatch.setattr(app_module, "get_settings", lambda: settings)
@@ -69,6 +71,12 @@ async def test_lifespan_builds_job_repository_from_the_shared_engine(
         subscription_repository, job_repository, track_repository
     )
     services.job_store.recover.assert_called_once_with()
+    services.job_executor.recover_track_transactions.assert_called_once_with(
+        recovered_jobs
+    )
+    services.job_executor.reconcile_terminal_track_intents.assert_called_once_with(
+        recovered_jobs
+    )
     services.job_executor.resume_pending_jobs.assert_called_once_with()
     services.job_store.create.assert_not_called()
 

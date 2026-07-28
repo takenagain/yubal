@@ -79,11 +79,15 @@ def test_bootstrap_queues_enabled_subscriptions_in_repository_order() -> None:
     repository = RepositoryDouble(subscriptions)
     executor = RecordingExecutor()
 
-    jobs = CatalogBootstrap(repository, executor).enqueue_all()
+    result = CatalogBootstrap(repository, executor).enqueue_all()
 
     assert repository.calls == [True]
-    assert [job.subscription_id for job in jobs] == [UUID(int=3), UUID(int=1)]
-    assert all(job.mode is JobMode.CATALOG for job in jobs)
+    assert [job.subscription_id for job in result.jobs] == [
+        UUID(int=3),
+        UUID(int=1),
+    ]
+    assert result.deduplicated is False
+    assert all(job.mode is JobMode.CATALOG for job in result.jobs)
     assert [item.id for item in executor.subscriptions] == [UUID(int=3), UUID(int=1)]
 
 
@@ -120,8 +124,9 @@ def test_bootstrap_retry_reuses_the_existing_catalog_job() -> None:
             self.subscriptions.append(subscription)
             return JobCreateResult(existing, should_start=False, deduplicated=True)
 
-    jobs = CatalogBootstrap(
+    result = CatalogBootstrap(
         RepositoryDouble([subscription(1)]), DeduplicatingExecutor()
     ).enqueue_all()
 
-    assert jobs == [existing]
+    assert result.jobs == [existing]
+    assert result.deduplicated is True

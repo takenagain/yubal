@@ -1,15 +1,24 @@
 """Tests for JobExecutor lifecycle, timeout enforcement, and recovery."""
 
 import asyncio
+import threading
 import time
-from typing import Any
+from pathlib import Path
+from typing import Any, cast
 from unittest.mock import MagicMock
 from uuid import UUID
 
 import pytest
-from yubal import AudioCodec
+from yubal import (
+    AudioCodec,
+    CancelToken,
+    DownloadResult,
+    DownloadStatus,
+    TrackMetadata,
+)
 from yubal_api.db.job_repository import JobRepository
 from yubal_api.db.subscription import Subscription, SubscriptionType
+from yubal_api.db.track import TrackRecord
 from yubal_api.domain.enums import JobMode, JobSource, JobStatus
 from yubal_api.domain.job import ContentInfo, Job
 from yubal_api.services.job_event_bus import JobEventBus
@@ -17,6 +26,10 @@ from yubal_api.services.job_executor import JobExecutor
 from yubal_api.services.job_store import JobStore
 from yubal_api.services.protocols import JobCreateResult
 from yubal_api.services.sync_service import SyncResult, SyncService
+from yubal_api.services.track_download_service import (
+    AudioProperties,
+    TrackDownloadService,
+)
 
 
 class FakeJobStore:
@@ -27,6 +40,7 @@ class FakeJobStore:
         self.transition_kwargs: list[dict[str, Any]] = []
         self.released: list[str] = []
         self._pending: list[Job] = []
+        self.jobs: dict[str, Job] = {}
 
     def create(
         self,
@@ -52,12 +66,30 @@ class FakeJobStore:
             track_video_id=track_video_id,
             replace_existing=replace_existing,
         )
+        self.jobs[job.id] = job
         return JobCreateResult(job, should_start=True)
 
     def transition(self, job_id: str, status: JobStatus, **kwargs: Any) -> Job:
         self.transitions.append((job_id, status))
         self.transition_kwargs.append(kwargs)
-        return Job(id=job_id, url="", audio_format=AudioCodec.OPUS, status=status)
+        current = self.get(job_id)
+        assert current is not None
+        if not current.status.is_finished:
+            current.status = status
+        return current
+
+    def get(self, job_id: str) -> Job | None:
+        return self.jobs.setdefault(
+            job_id,
+            Job(id=job_id, url="", audio_format=AudioCodec.OPUS),
+        )
+
+    def cancel(self, job_id: str) -> bool:
+        current = self.get(job_id)
+        if current is None or current.status.is_finished:
+            return False
+        current.status = JobStatus.CANCELLED
+        return True
 
     def pop_next_pending(self) -> Job | None:
         return self._pending.pop(0) if self._pending else None
@@ -94,6 +126,158 @@ def make_durable_store(
 
 class TestExecutorRecovery:
     """A restart claims only one recoverable job and skips terminal work."""
+
+    def test_track_transaction_recovery_receives_job_status_and_video_identity(
+        self,
+        tmp_path: Any,
+    ) -> None:
+        """Crash manifests are bound to both the durable job and exact track."""
+        track_service = MagicMock()
+        executor = JobExecutor(
+            job_store=FakeJobStore(),
+            base_path=tmp_path,
+            track_download_service=track_service,
+        )
+        jobs = [
+            Job(
+                id="track-pending",
+                url="",
+                status=JobStatus.PENDING,
+                track_video_id="video-pending",
+            ),
+            Job(
+                id="track-done",
+                url="",
+                status=JobStatus.COMPLETED,
+                track_video_id="video-done",
+            ),
+            Job(id="playlist", url="", status=JobStatus.FAILED),
+        ]
+
+        executor.recover_track_transactions(jobs)
+
+        track_service.recover_transactions.assert_called_once_with(
+            {
+                "track-pending": (JobStatus.PENDING, "video-pending", False),
+                "track-done": (JobStatus.COMPLETED, "video-done", False),
+            }
+        )
+
+    def test_startup_replays_latest_track_intents_in_fifo_order(
+        self,
+        tmp_path: Any,
+    ) -> None:
+        """An older terminal row cannot erase a newer pending catalog intent."""
+        events: list[tuple[str, str, bool | None]] = []
+
+        class RecoveryCatalog:
+            def restore_intent(
+                self,
+                video_id: str,
+                *,
+                replace_existing: bool,
+            ) -> None:
+                events.append(("restore", video_id, replace_existing))
+
+            def reconcile(self, video_id: str) -> None:
+                events.append(("reconcile", video_id, None))
+
+        catalog: Any = RecoveryCatalog()
+        executor = JobExecutor(
+            job_store=FakeJobStore(),
+            base_path=tmp_path,
+            catalog_service=catalog,
+        )
+        jobs = [
+            Job(
+                id="older-terminal",
+                url="",
+                status=JobStatus.COMPLETED,
+                track_video_id="still-queued",
+            ),
+            Job(
+                id="latest-terminal",
+                url="",
+                status=JobStatus.CANCELLED,
+                track_video_id="repair-me",
+            ),
+            Job(
+                id="newer-pending",
+                url="",
+                status=JobStatus.PENDING,
+                track_video_id="still-queued",
+                replace_existing=True,
+            ),
+            Job(id="playlist", url="", status=JobStatus.COMPLETED),
+        ]
+
+        executor.reconcile_terminal_track_intents(jobs)
+
+        assert events == [
+            ("reconcile", "repair-me", None),
+            ("restore", "still-queued", True),
+        ]
+
+    def test_completed_transaction_recovery_preserves_newer_pending_intent(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        """Filesystem settlement precedes one replay of the latest crashed intent."""
+        library = tmp_path / "library"
+        catalog = FilesystemTrackCatalog()
+        track_service, target = filesystem_track_service(library, catalog)
+        track_service.redownload(
+            "video_1",
+            CancelToken(),
+            job_id="older-completed",
+        )
+        jobs = [
+            Job(
+                id="older-completed",
+                url="",
+                status=JobStatus.COMPLETED,
+                track_video_id="video_1",
+                replace_existing=True,
+            ),
+            Job(
+                id="newer-pending",
+                url="",
+                status=JobStatus.PENDING,
+                track_video_id="video_1",
+                replace_existing=True,
+            ),
+        ]
+        executor = JobExecutor(
+            job_store=FakeJobStore(),
+            base_path=library,
+            catalog_service=cast(Any, catalog),
+            track_download_service=track_service,
+        )
+
+        executor.recover_track_transactions(jobs)
+        executor.reconcile_terminal_track_intents(jobs)
+
+        assert target.read_bytes() == b"replacement"
+        assert not list(library.glob(".yubal-replace-*"))
+        assert catalog.reconciled_video_ids == []
+        assert catalog.restored_intents == [("video_1", True)]
+        assert catalog.record.download_status == "replacing"
+
+    def test_empty_track_history_still_scans_orphan_transactions(
+        self,
+        tmp_path: Any,
+    ) -> None:
+        """Pruned job rows do not strand private rollback material forever."""
+        track_service = MagicMock()
+        executor = JobExecutor(
+            job_store=FakeJobStore(),
+            base_path=tmp_path,
+            track_download_service=track_service,
+        )
+
+        executor.recover_track_transactions([])
+
+        track_service.recover_transactions.assert_called_once_with({})
 
     def test_resume_claims_only_the_oldest_pending_job(
         self,
@@ -352,19 +536,192 @@ class RecordingTrackDownloadService:
         self.error = error
         self.calls: list[tuple[str, bool]] = []
 
-    def download(self, video_id: str, cancel_token: Any) -> object:
+    def download(
+        self,
+        video_id: str,
+        cancel_token: Any,
+        *,
+        job_id: str | None = None,
+    ) -> object:
         del cancel_token
+        assert job_id is not None
         self.calls.append((video_id, False))
         if self.error is not None:
             raise self.error
         return object()
 
-    def redownload(self, video_id: str, cancel_token: Any) -> object:
+    def redownload(
+        self,
+        video_id: str,
+        cancel_token: Any,
+        *,
+        job_id: str | None = None,
+    ) -> object:
         del cancel_token
+        assert job_id is not None
         self.calls.append((video_id, True))
         if self.error is not None:
             raise self.error
         return object()
+
+    def recover_transactions(self, job_states: Any) -> None:
+        del job_states
+
+
+class TransactionalTrackResult:
+    """Observe whether the executor commits or aborts an installed result."""
+
+    def __init__(self) -> None:
+        self.finalized = threading.Event()
+        self.aborted = threading.Event()
+
+    def finalize(self) -> None:
+        self.finalized.set()
+
+    def abort(self) -> None:
+        self.aborted.set()
+
+
+class TransactionalTrackService:
+    """Return a controllable two-phase result from either direct-track operation."""
+
+    def __init__(self, result: TransactionalTrackResult) -> None:
+        self.result = result
+        self.calls = 0
+
+    def download(
+        self,
+        video_id: str,
+        cancel_token: Any,
+        *,
+        job_id: str | None = None,
+    ) -> object:
+        del video_id, cancel_token
+        assert job_id is not None
+        self.calls += 1
+        return self.result
+
+    redownload = download
+
+    def recover_transactions(self, job_states: Any) -> None:
+        del job_states
+
+
+class FilesystemTrackCatalog:
+    """Real-file catalog boundary that can hold the final post-install probe."""
+
+    def __init__(
+        self,
+        *,
+        probe_started: threading.Event | None = None,
+        release_probe: threading.Event | None = None,
+        missing: bool = False,
+    ) -> None:
+        self.record = TrackRecord(
+            video_id="video_1",
+            title="Song",
+            artist="Artist",
+            album="Album",
+            output_path=None if missing else "Artist/Album/Song.opus",
+            download_status="missing" if missing else "downloaded",
+            codec=None if missing else "opus",
+        )
+        self.probe_started = probe_started
+        self.release_probe = release_probe
+        self.reconciled_video_ids: list[str] = []
+        self.restored_intents: list[tuple[str, bool]] = []
+
+    def get(self, video_id: str) -> TrackRecord | None:
+        return self.record if video_id == self.record.video_id else None
+
+    def probe_existing(self, video_id: str, path: Path) -> TrackRecord:
+        del video_id, path
+        if self.probe_started is not None:
+            self.probe_started.set()
+        if self.release_probe is not None:
+            assert self.release_probe.wait(timeout=2)
+        self.record.download_status = "downloaded"
+        return self.record
+
+    def record_failure(self, video_id: str, error: str) -> TrackRecord:
+        del video_id
+        self.record.last_error = error
+        return self.record
+
+    def reconcile(self, video_id: str) -> TrackRecord:
+        self.reconciled_video_ids.append(video_id)
+        self.record.download_status = "downloaded"
+        self.record.last_error = None
+        return self.record
+
+    def restore_intent(
+        self,
+        video_id: str,
+        *,
+        replace_existing: bool,
+    ) -> TrackRecord:
+        self.restored_intents.append((video_id, replace_existing))
+        self.record.download_status = "replacing" if replace_existing else "queued"
+        return self.record
+
+
+class FilesystemTrackPipeline:
+    """Emit one actual staged file for executor/transaction integration tests."""
+
+    def run(
+        self,
+        url: str,
+        base_path: Path,
+        cancel_token: CancelToken,
+        *,
+        strict_postprocessing: bool,
+    ) -> DownloadResult:
+        del url, cancel_token
+        assert strict_postprocessing is True
+        output = base_path / "Artist" / "Album" / "Song.opus"
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_bytes(b"replacement")
+        output.with_suffix(".lrc").write_bytes(b"new lyrics")
+        return DownloadResult(
+            track=TrackMetadata(
+                source_video_id="video_1",
+                atv_video_id="video_1",
+                title="Song",
+                artists=["Artist"],
+                album="Album",
+                album_artists=["Artist"],
+            ),
+            status=DownloadStatus.SUCCESS,
+            output_path=output,
+            video_id_used="video_1",
+        )
+
+
+def filesystem_track_service(
+    library: Path,
+    catalog: FilesystemTrackCatalog,
+) -> tuple[TrackDownloadService, Path]:
+    """Create a real replacement service and its original target."""
+    target = library / "Artist" / "Album" / "Song.opus"
+    if catalog.record.output_path is not None:
+        target.parent.mkdir(parents=True)
+        target.write_bytes(b"original")
+        target.with_suffix(".lrc").write_bytes(b"old lyrics")
+    return (
+        TrackDownloadService(
+            catalog=catalog,
+            base_path=library,
+            audio_format=AudioCodec.OPUS,
+            pipeline=FilesystemTrackPipeline(),
+            audio_prober=lambda _path: AudioProperties(
+                "opus",
+                256.0,
+                48_000,
+                2,
+            ),
+        ),
+        target,
+    )
 
 
 @pytest.mark.enable_socket
@@ -464,6 +821,333 @@ class TestTrackJobExecution:
         assert [status for _, status in store.transitions][-1] is JobStatus.FAILED
         assert store.released == ["track-job"]
         assert executor.started_job_ids == ["next"]
+
+    @pytest.mark.asyncio
+    async def test_track_install_aborts_when_cancel_wins_completed_transition(
+        self,
+        tmp_path: Any,
+    ) -> None:
+        """A terminal CANCELLED row wins over a returned filesystem install."""
+
+        class CancellationWinsStore(FakeJobStore):
+            def transition(
+                self,
+                job_id: str,
+                status: JobStatus,
+                **kwargs: Any,
+            ) -> Job:
+                if status is JobStatus.COMPLETED:
+                    assert self.cancel(job_id) is True
+                return super().transition(job_id, status, **kwargs)
+
+        store = CancellationWinsStore()
+        result = TransactionalTrackResult()
+        executor = JobExecutor(
+            job_store=store,
+            base_path=tmp_path,
+            track_download_service=TransactionalTrackService(result),
+        )
+
+        await executor._run_job(
+            "cancel-wins",
+            "https://music.youtube.com/watch?v=video_1",
+            track_video_id="video_1",
+        )
+
+        assert result.aborted.is_set() is True
+        assert result.finalized.is_set() is False
+        stored = store.get("cancel-wins")
+        assert stored is not None
+        assert stored.status is JobStatus.CANCELLED
+        assert store.released == ["cancel-wins"]
+
+    @pytest.mark.asyncio
+    async def test_track_install_aborts_when_completed_persistence_fails(
+        self,
+        tmp_path: Any,
+    ) -> None:
+        """A failed durable COMPLETED write cannot consume rollback material."""
+
+        class CompletedWriteFailsStore(FakeJobStore):
+            def transition(
+                self,
+                job_id: str,
+                status: JobStatus,
+                **kwargs: Any,
+            ) -> Job:
+                if status is JobStatus.COMPLETED:
+                    raise OSError("completed persistence failed")
+                return super().transition(job_id, status, **kwargs)
+
+        store = CompletedWriteFailsStore()
+        result = TransactionalTrackResult()
+        executor = JobExecutor(
+            job_store=store,
+            base_path=tmp_path,
+            track_download_service=TransactionalTrackService(result),
+        )
+
+        await executor._run_job(
+            "complete-fails",
+            "https://music.youtube.com/watch?v=video_1",
+            track_video_id="video_1",
+        )
+
+        assert result.aborted.is_set() is True
+        assert result.finalized.is_set() is False
+        stored = store.get("complete-fails")
+        assert stored is not None
+        assert stored.status is JobStatus.FAILED
+        assert store.released == ["complete-fails"]
+
+    @pytest.mark.asyncio
+    async def test_failed_completed_write_restores_real_installed_file(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        """The durable commit boundary keeps a filesystem-real backup alive."""
+
+        class CompletedWriteFailsStore(FakeJobStore):
+            def transition(
+                self,
+                job_id: str,
+                status: JobStatus,
+                **kwargs: Any,
+            ) -> Job:
+                if status is JobStatus.COMPLETED:
+                    raise OSError("completed persistence failed")
+                return super().transition(job_id, status, **kwargs)
+
+        store = CompletedWriteFailsStore()
+        library = tmp_path / "library"
+        service, target = filesystem_track_service(
+            library,
+            FilesystemTrackCatalog(),
+        )
+        executor = JobExecutor(
+            job_store=store,
+            base_path=library,
+            track_download_service=service,
+        )
+
+        await executor._run_job(
+            "real-complete-fails",
+            "https://music.youtube.com/watch?v=video_1",
+            track_video_id="video_1",
+            replace_existing=True,
+        )
+
+        assert target.read_bytes() == b"original"
+        assert target.with_suffix(".lrc").read_bytes() == b"old lyrics"
+        assert not list(target.parent.glob(".yubal-replace-*"))
+        stored = store.get("real-complete-fails")
+        assert stored is not None
+        assert stored.status is JobStatus.FAILED
+
+    @pytest.mark.asyncio
+    async def test_failed_completed_write_removes_real_first_install(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        """A missing-track install is not committed before the durable job row."""
+
+        class CompletedWriteFailsStore(FakeJobStore):
+            def transition(
+                self,
+                job_id: str,
+                status: JobStatus,
+                **kwargs: Any,
+            ) -> Job:
+                if status is JobStatus.COMPLETED:
+                    raise OSError("completed persistence failed")
+                return super().transition(job_id, status, **kwargs)
+
+        store = CompletedWriteFailsStore()
+        library = tmp_path / "library"
+        service, target = filesystem_track_service(
+            library,
+            FilesystemTrackCatalog(missing=True),
+        )
+        executor = JobExecutor(
+            job_store=store,
+            base_path=library,
+            track_download_service=service,
+        )
+
+        await executor._run_job(
+            "real-new-complete-fails",
+            "https://music.youtube.com/watch?v=video_1",
+            track_video_id="video_1",
+        )
+
+        assert not target.exists()
+        assert not target.with_suffix(".lrc").exists()
+        assert not list(target.parent.glob(".yubal-replace-*"))
+        stored = store.get("real-new-complete-fails")
+        assert stored is not None
+        assert stored.status is JobStatus.FAILED
+
+    @pytest.mark.asyncio
+    async def test_timeout_during_final_probe_restores_real_installed_file(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        """A timed-out post-install probe drains rollback before FIFO release."""
+        store = FakeJobStore()
+        probe_started = threading.Event()
+        release_probe = threading.Event()
+        library = tmp_path / "library"
+        service, target = filesystem_track_service(
+            library,
+            FilesystemTrackCatalog(
+                probe_started=probe_started,
+                release_probe=release_probe,
+            ),
+        )
+        executor = JobExecutor(
+            job_store=store,
+            base_path=library,
+            track_download_service=service,
+            job_timeout=0.02,
+        )
+        task = asyncio.create_task(
+            executor._run_job(
+                "real-timeout",
+                "https://music.youtube.com/watch?v=video_1",
+                track_video_id="video_1",
+                replace_existing=True,
+            )
+        )
+        try:
+            assert await asyncio.to_thread(probe_started.wait, 1)
+            await asyncio.sleep(0.05)
+        finally:
+            release_probe.set()
+        await asyncio.wait_for(task, timeout=1)
+
+        assert target.read_bytes() == b"original"
+        assert target.with_suffix(".lrc").read_bytes() == b"old lyrics"
+        assert not list(target.parent.glob(".yubal-replace-*"))
+        stored = store.get("real-timeout")
+        assert stored is not None
+        assert stored.status is JobStatus.FAILED
+        assert store.released == ["real-timeout"]
+
+    @pytest.mark.asyncio
+    async def test_start_job_registers_token_before_scheduling_execution(
+        self,
+        tmp_path: Any,
+    ) -> None:
+        """Immediate cancellation cannot fall between create_task and token setup."""
+        store = FakeJobStore()
+        job = Job(
+            id="cancel-before-loop",
+            url="https://music.youtube.com/watch?v=video_1",
+            track_video_id="video_1",
+        )
+        store.jobs[job.id] = job
+        track_service = RecordingTrackDownloadService()
+        executor = JobExecutor(
+            job_store=store,
+            base_path=tmp_path,
+            track_download_service=track_service,
+        )
+
+        executor.start_job(job)
+        assert executor.cancel_job(job.id) is True
+        assert store.cancel(job.id) is True
+        await asyncio.gather(*executor._background_tasks, return_exceptions=True)
+
+        assert track_service.calls == []
+        stored = store.get(job.id)
+        assert stored is not None
+        assert stored.status is JobStatus.CANCELLED
+
+    @pytest.mark.asyncio
+    async def test_cancelled_durable_row_never_executes_external_work(
+        self,
+        tmp_path: Any,
+    ) -> None:
+        """A stale scheduled task must re-read the terminal durable state."""
+        store = FakeJobStore()
+        job = Job(
+            id="already-cancelled",
+            url="https://music.youtube.com/watch?v=video_1",
+            track_video_id="video_1",
+            status=JobStatus.CANCELLED,
+        )
+        store.jobs[job.id] = job
+        track_service = RecordingTrackDownloadService()
+        executor = JobExecutor(
+            job_store=store,
+            base_path=tmp_path,
+            track_download_service=track_service,
+        )
+
+        executor.start_job(job)
+        await asyncio.gather(*executor._background_tasks, return_exceptions=True)
+
+        assert track_service.calls == []
+        stored = store.get(job.id)
+        assert stored is not None
+        assert stored.status is JobStatus.CANCELLED
+
+    @pytest.mark.asyncio
+    async def test_nonpending_durable_row_never_executes_external_work(
+        self,
+        tmp_path: Any,
+    ) -> None:
+        """A duplicate task cannot re-enter an already active durable job."""
+        store = FakeJobStore()
+        job = Job(
+            id="already-active",
+            url="https://music.youtube.com/watch?v=video_1",
+            track_video_id="video_1",
+            status=JobStatus.FETCHING_INFO,
+        )
+        store.jobs[job.id] = job
+        track_service = RecordingTrackDownloadService()
+        executor = JobExecutor(
+            job_store=store,
+            base_path=tmp_path,
+            track_download_service=track_service,
+        )
+
+        executor.start_job(job)
+        await asyncio.gather(*executor._background_tasks, return_exceptions=True)
+
+        assert track_service.calls == []
+        assert store.get(job.id) is job
+        assert job.status is JobStatus.FETCHING_INFO
+
+    @pytest.mark.asyncio
+    async def test_duplicate_start_keeps_original_cancellation_token(
+        self,
+        tmp_path: Any,
+    ) -> None:
+        """A stale duplicate dispatch cannot replace the running worker token."""
+        store = FakeJobStore()
+        job = Job(
+            id="duplicate-start",
+            url="https://music.youtube.com/watch?v=video_1",
+            track_video_id="video_1",
+        )
+        store.jobs[job.id] = job
+        track_service = RecordingTrackDownloadService()
+        executor = JobExecutor(
+            job_store=store,
+            base_path=tmp_path,
+            track_download_service=track_service,
+        )
+
+        executor.start_job(job)
+        original_token = executor._cancel_tokens[job.id]
+        executor.start_job(job)
+
+        assert executor._cancel_tokens[job.id] is original_token
+        assert len(executor._background_tasks) == 1
+        await asyncio.gather(*executor._background_tasks, return_exceptions=True)
+        assert track_service.calls == [("video_1", False)]
 
     def test_recovered_track_job_retains_dispatch_arguments(
         self,
@@ -637,6 +1321,9 @@ class TestExecutorGracefulShutdown:
         await asyncio.wait_for(sync_started.wait(), timeout=1.0)
         executor.begin_shutdown()
 
+        await asyncio.sleep(0.03)
+        assert any(not task.done() for task in executor._background_tasks)
+        never_finishes.set()
         await asyncio.gather(*executor._background_tasks, return_exceptions=True)
         persisted_active = job_repository.get(active.job.id)
         assert persisted_active is not None
@@ -738,6 +1425,172 @@ class TestExecutorTimeout:
 
         # Active slot should have been released
         assert "test-job" in store.released
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("direct_track", [False, True])
+    async def test_timeout_drains_worker_before_releasing_serial_slot(
+        self,
+        tmp_path: Any,
+        monkeypatch: pytest.MonkeyPatch,
+        direct_track: bool,
+    ) -> None:
+        """A timed-out thread must exit before the durable FIFO advances."""
+        store = FakeJobStore()
+        store._pending.append(
+            Job(
+                id="next-job",
+                url="https://music.youtube.com/playlist?list=next",
+            )
+        )
+        started = threading.Event()
+        cancellation_seen = threading.Event()
+        allow_exit = threading.Event()
+        exited = threading.Event()
+
+        def block_until_released(cancel_token: Any) -> object:
+            started.set()
+            while not cancel_token.is_cancelled:
+                time.sleep(0.001)
+            cancellation_seen.set()
+            allow_exit.wait(timeout=2)
+            exited.set()
+            return object()
+
+        class BlockingTrackService:
+            def download(
+                self,
+                video_id: str,
+                cancel_token: Any,
+                *,
+                job_id: str | None = None,
+            ) -> object:
+                del video_id
+                assert job_id is not None
+                return block_until_released(cancel_token)
+
+            redownload = download
+
+            def recover_transactions(self, job_states: Any) -> None:
+                del job_states
+
+        def blocking_sync(
+            _self: Any,
+            _url: str,
+            _on_progress: Any,
+            cancel_token: Any,
+            *_args: Any,
+            **_kwargs: Any,
+        ) -> SyncResult:
+            block_until_released(cancel_token)
+            return SyncResult(success=True)
+
+        monkeypatch.setattr(
+            "yubal_api.services.job_executor.SyncService.run",
+            blocking_sync,
+        )
+        executor = RecordingStartExecutor(
+            job_store=store,
+            base_path=tmp_path,
+            track_download_service=BlockingTrackService(),
+            job_timeout=0.02,
+        )
+        task = asyncio.create_task(
+            executor._run_job(
+                "timed-out",
+                "https://music.youtube.com/watch?v=video_1",
+                track_video_id="video_1" if direct_track else None,
+            )
+        )
+
+        try:
+            for _ in range(200):
+                if started.is_set():
+                    break
+                await asyncio.sleep(0.001)
+            assert started.is_set()
+            for _ in range(200):
+                if cancellation_seen.is_set():
+                    break
+                await asyncio.sleep(0.001)
+            assert cancellation_seen.is_set()
+            assert exited.is_set() is False
+            assert task.done() is False
+            assert store.released == []
+            assert executor.started_job_ids == []
+        finally:
+            allow_exit.set()
+            await asyncio.wait_for(task, timeout=1)
+
+        assert exited.is_set() is True
+        assert store.released == ["timed-out"]
+        assert executor.started_job_ids == ["next-job"]
+        assert [status for _, status in store.transitions][-1] is JobStatus.FAILED
+
+    @pytest.mark.asyncio
+    async def test_repeated_task_cancellation_cannot_abandon_worker(
+        self,
+        tmp_path: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A second cancellation while joining must not release a live worker."""
+        store = FakeJobStore()
+        started = threading.Event()
+        cancellation_seen = threading.Event()
+        allow_exit = threading.Event()
+        exited = threading.Event()
+
+        def blocking_sync(
+            _self: Any,
+            _url: str,
+            _on_progress: Any,
+            cancel_token: Any,
+            *_args: Any,
+            **_kwargs: Any,
+        ) -> SyncResult:
+            started.set()
+            while not cancel_token.is_cancelled:
+                time.sleep(0.001)
+            cancellation_seen.set()
+            allow_exit.wait(timeout=2)
+            exited.set()
+            return SyncResult(success=True)
+
+        monkeypatch.setattr(
+            "yubal_api.services.job_executor.SyncService.run",
+            blocking_sync,
+        )
+        executor = JobExecutor(
+            job_store=store,
+            base_path=tmp_path,
+            job_timeout=10,
+        )
+        task = asyncio.create_task(
+            executor._run_job("cancelled-twice", "https://example.com")
+        )
+
+        try:
+            for _ in range(200):
+                if started.is_set():
+                    break
+                await asyncio.sleep(0.001)
+            assert started.is_set()
+            task.cancel()
+            for _ in range(200):
+                if cancellation_seen.is_set():
+                    break
+                await asyncio.sleep(0.001)
+            assert cancellation_seen.is_set()
+            task.cancel()
+            await asyncio.sleep(0.02)
+            assert task.done() is False
+            assert store.released == []
+        finally:
+            allow_exit.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(asyncio.shield(task), timeout=1)
+
+        assert exited.is_set() is True
+        assert store.released == ["cancelled-twice"]
 
     @pytest.mark.asyncio
     async def test_normal_completion_within_timeout(
@@ -982,6 +1835,17 @@ class TestExecutorCatalogCallbacks:
 
             def record_result(self, result: object) -> None:
                 calls.append(("result", result))
+
+            def reconcile(self, video_id: str) -> None:
+                del video_id
+
+            def restore_intent(
+                self,
+                video_id: str,
+                *,
+                replace_existing: bool,
+            ) -> None:
+                del video_id, replace_existing
 
         executor = JobExecutor(
             job_store=store,

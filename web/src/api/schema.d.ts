@@ -187,7 +187,7 @@ export interface paths {
         };
         /**
          * Cookies Status
-         * @description Check if cookies file is configured.
+         * @description Return conservative cookie age guidance without exposing content.
          */
         get: operations["cookies_status_api_cookies_status_get"];
         put?: never;
@@ -225,6 +225,134 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/subscriptions/catalog": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Catalog All
+         * @description Queue metadata-only refreshes for every enabled subscription.
+         */
+        post: operations["catalog_all_api_subscriptions_catalog_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/subscriptions/{subscription_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Subscription Overview
+         * @description Return one subscription's browser overview.
+         */
+        get: operations["get_subscription_overview_api_subscriptions__subscription_id__get"];
+        put?: never;
+        post?: never;
+        /**
+         * Delete Subscription
+         * @description Delete a subscription.
+         */
+        delete: operations["delete_subscription_api_subscriptions__subscription_id__delete"];
+        options?: never;
+        head?: never;
+        /**
+         * Update Subscription
+         * @description Update a subscription.
+         */
+        patch: operations["update_subscription_api_subscriptions__subscription_id__patch"];
+        trace?: never;
+    };
+    "/subscriptions/{subscription_id}/tracks": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Subscription Tracks
+         * @description Search, filter, and paginate effective ordered membership rows.
+         */
+        get: operations["list_subscription_tracks_api_subscriptions__subscription_id__tracks_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/subscriptions/{subscription_id}/catalog": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Catalog Subscription
+         * @description Queue one metadata-only catalog refresh.
+         */
+        post: operations["catalog_subscription_api_subscriptions__subscription_id__catalog_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/subscriptions/{subscription_id}/tracks/{video_id}/download": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Download Track
+         * @description Queue a missing member using the normal direct-track pipeline.
+         */
+        post: operations["download_track_api_subscriptions__subscription_id__tracks__video_id__download_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/subscriptions/{subscription_id}/tracks/{video_id}/redownload": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Redownload Track
+         * @description Queue a safe atomic replacement for one playlist member.
+         */
+        post: operations["redownload_track_api_subscriptions__subscription_id__tracks__video_id__redownload_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/subscriptions/sync": {
         parameters: {
             query?: never;
@@ -254,7 +382,7 @@ export interface paths {
         };
         /**
          * List Subscriptions
-         * @description List all subscriptions.
+         * @description List all subscriptions with effective catalog and durable-job summaries.
          */
         get: operations["list_subscriptions_api_subscriptions_get"];
         put?: never;
@@ -267,30 +395,6 @@ export interface paths {
         options?: never;
         head?: never;
         patch?: never;
-        trace?: never;
-    };
-    "/subscriptions/{subscription_id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post?: never;
-        /**
-         * Delete Subscription
-         * @description Delete a subscription.
-         */
-        delete: operations["delete_subscription_api_subscriptions__subscription_id__delete"];
-        options?: never;
-        head?: never;
-        /**
-         * Update Subscription
-         * @description Update a subscription.
-         */
-        patch: operations["update_subscription_api_subscriptions__subscription_id__patch"];
         trace?: never;
     };
     "/subscriptions/{subscription_id}/sync": {
@@ -333,6 +437,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Backup Status
+         * @description Return a path-free queue, quality, guard, and cookie snapshot.
+         */
+        get: operations["backup_status_api_status_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -344,6 +468,46 @@ export interface components {
          */
         AudioCodec: "opus" | "mp3" | "m4a";
         /**
+         * BackupStatusResponse
+         * @description Single polling snapshot used alongside the existing SSE streams.
+         */
+        BackupStatusResponse: {
+            batch: components["schemas"]["BatchStatus"];
+            current_job: components["schemas"]["CurrentJobStatus"] | null;
+            current_track: components["schemas"]["CurrentTrackStatus"] | null;
+            /** Next Jobs */
+            next_jobs: components["schemas"]["QueuedJobStatus"][];
+            latest_quality: components["schemas"]["LatestQualityStatus"] | null;
+            quality_guard: components["schemas"]["QualityGuardStatus"];
+            cookies: components["schemas"]["CookiesStatusResponse"];
+        };
+        /**
+         * BatchStatus
+         * @description Counts and progress for the watcher's current FIFO batch.
+         */
+        BatchStatus: {
+            /** Job Ids */
+            job_ids: string[];
+            /** Total */
+            total: number;
+            /** Completed */
+            completed: number;
+            /** Active */
+            active: number;
+            /** Pending */
+            pending: number;
+            /** Failed */
+            failed: number;
+            /** Cancelled */
+            cancelled: number;
+            /** Processed */
+            processed: number;
+            /** Capped */
+            capped: number;
+            /** Overall Progress */
+            overall_progress: number;
+        };
+        /**
          * CancelJobResponse
          * @description Response when a job is cancelled.
          */
@@ -354,6 +518,36 @@ export interface components {
              * @constant
              */
             message: "Job cancelled";
+        };
+        /**
+         * CatalogBootstrapResponse
+         * @description Durable enqueue result for the enabled-subscription bootstrap.
+         */
+        CatalogBootstrapResponse: {
+            /** Job Ids */
+            job_ids: string[];
+            /** Deduplicated */
+            deduplicated: boolean;
+        };
+        /**
+         * CatalogCountsResponse
+         * @description Effective membership counts for one subscription.
+         */
+        CatalogCountsResponse: {
+            /** Total */
+            total: number;
+            /** Unknown */
+            unknown: number;
+            /** Missing */
+            missing: number;
+            /** Queued */
+            queued: number;
+            /** Downloaded */
+            downloaded: number;
+            /** Failed */
+            failed: number;
+            /** Replacing */
+            replacing: number;
         };
         /**
          * ClearJobsResponse
@@ -420,11 +614,24 @@ export interface components {
         ContentKind: "album" | "playlist" | "track";
         /**
          * CookiesStatusResponse
-         * @description Cookies status response model.
+         * @description Path- and content-free cookie age guidance.
          */
         CookiesStatusResponse: {
             /** Configured */
             configured: boolean;
+            /** Modified At */
+            modified_at: string | null;
+            /** Age Seconds */
+            age_seconds: number | null;
+            /** Remaining Low Seconds */
+            remaining_low_seconds: number;
+            /** Remaining High Seconds */
+            remaining_high_seconds: number;
+            /**
+             * Refresh State
+             * @enum {string}
+             */
+            refresh_state: "fresh" | "recommended" | "overdue" | "unavailable";
         };
         /**
          * CookiesUploadRequest
@@ -468,6 +675,40 @@ export interface components {
              * @description Ignore existing metadata caches and refresh from upstream
              */
             no_cache?: boolean;
+        };
+        /**
+         * CurrentJobStatus
+         * @description Path-free presentation of the currently executing job.
+         */
+        CurrentJobStatus: {
+            /** Id */
+            id: string;
+            /** Subscription Id */
+            subscription_id: string | null;
+            /** Title */
+            title: string;
+            /** Status */
+            status: string;
+            /** Phase */
+            phase: string;
+            /** Progress */
+            progress: number;
+            /** Max Items */
+            max_items: number | null;
+        };
+        /**
+         * CurrentTrackStatus
+         * @description The newest track-progress event in the active log session.
+         */
+        CurrentTrackStatus: {
+            /** Title */
+            title: string;
+            /** Artist */
+            artist: string;
+            /** Current */
+            current: number;
+            /** Total */
+            total: number;
         };
         /**
          * ErrorResponse
@@ -520,12 +761,24 @@ export interface components {
              */
             no_cache: boolean;
             /**
+             * Track Video Id
+             * @default null
+             */
+            track_video_id: string | null;
+            /**
+             * Replace Existing
+             * @default false
+             */
+            replace_existing: boolean;
+            /**
              * Subscription Id
              * @default null
              */
             subscription_id: string | null;
             /** @default manual */
             source: components["schemas"]["JobSource"];
+            /** @default download */
+            mode: components["schemas"]["JobMode"];
             /** @default pending */
             status: components["schemas"]["JobStatus"];
             /**
@@ -554,6 +807,16 @@ export interface components {
             completed_at: string | null;
         };
         /**
+         * JobActionResponse
+         * @description Durable enqueue result for one track or subscription.
+         */
+        JobActionResponse: {
+            /** Job Id */
+            job_id: string;
+            /** Deduplicated */
+            deduplicated: boolean;
+        };
+        /**
          * JobCreatedResponse
          * @description Response when a job is created.
          */
@@ -573,6 +836,12 @@ export interface components {
             deduplicated: boolean;
         };
         /**
+         * JobMode
+         * @description The durable execution behavior requested for a job.
+         * @enum {string}
+         */
+        JobMode: "download" | "catalog";
+        /**
          * JobSource
          * @description Source of a background job.
          * @enum {string}
@@ -591,6 +860,31 @@ export interface components {
         JobsResponse: {
             /** Jobs */
             jobs: components["schemas"]["Job"][];
+        };
+        /**
+         * LatestQualityStatus
+         * @description Newest available locally measured output.
+         */
+        LatestQualityStatus: {
+            /** Video Id */
+            video_id: string;
+            /** Title */
+            title: string;
+            /** Artist */
+            artist: string;
+            /** Codec */
+            codec: string | null;
+            /** Bitrate Kbps */
+            bitrate_kbps: number | null;
+            /** Sample Rate Hz */
+            sample_rate_hz: number | null;
+            /** Channels */
+            channels: number | null;
+            /**
+             * Measured At
+             * Format: date-time
+             */
+            measured_at: string;
         };
         /**
          * LogEntry
@@ -817,6 +1111,47 @@ export interface components {
             };
         };
         /**
+         * QualityGuardStatus
+         * @description Allowlisted public projection of the external quality guard.
+         */
+        QualityGuardStatus: {
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "starting" | "armed" | "waiting_for_api" | "triggered" | "stopped" | "unavailable";
+            /** Threshold Kbps */
+            threshold_kbps?: number | null;
+            /** Required Streak */
+            required_streak?: number | null;
+            /** Consecutive Low */
+            consecutive_low?: number | null;
+            /** Last Bitrate Kbps */
+            last_bitrate_kbps?: number | null;
+            /** Last Measured At */
+            last_measured_at?: string | null;
+        };
+        /**
+         * QueuedJobStatus
+         * @description Path-free presentation of one pending FIFO item.
+         */
+        QueuedJobStatus: {
+            /** Id */
+            id: string;
+            /** Subscription Id */
+            subscription_id: string | null;
+            /** Title */
+            title: string;
+            /**
+             * Status
+             * @default pending
+             * @constant
+             */
+            status: "pending";
+            /** Max Items */
+            max_items: number | null;
+        };
+        /**
          * SchedulerStatus
          * @description Scheduler status response.
          */
@@ -867,12 +1202,50 @@ export interface components {
             max_items?: number | null;
         };
         /**
-         * SubscriptionListResponse
-         * @description List of subscriptions response.
+         * SubscriptionOverview
+         * @description A subscription with catalog and durable-job summary data.
          */
-        SubscriptionListResponse: {
+        SubscriptionOverview: {
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            type: components["schemas"]["SubscriptionType"];
+            /**
+             * Url
+             * Format: uri
+             */
+            url: string;
+            /** Name */
+            name: string;
+            /** Enabled */
+            enabled: boolean;
+            /** Max Items */
+            max_items: number | null;
+            /**
+             * Thumbnail Url
+             * Format: uri
+             */
+            thumbnail_url?: string | null;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Last Synced At */
+            last_synced_at: string | null;
+            catalog_counts: components["schemas"]["CatalogCountsResponse"];
+            current_job: components["schemas"]["Job"] | null;
+            last_completed_job: components["schemas"]["Job"] | null;
+        };
+        /**
+         * SubscriptionOverviewList
+         * @description Bulk subscription overview response.
+         */
+        SubscriptionOverviewList: {
             /** Items */
-            items: components["schemas"]["SubscriptionResponse"][];
+            items: components["schemas"]["SubscriptionOverview"][];
         };
         /**
          * SubscriptionResponse
@@ -935,6 +1308,70 @@ export interface components {
              * @default false
              */
             deduplicated: boolean;
+        };
+        /**
+         * TrackItem
+         * @description Browser-safe effective catalog row with no storage path.
+         */
+        TrackItem: {
+            /** Position */
+            position: number;
+            /** Video Id */
+            video_id: string;
+            /** Title */
+            title: string;
+            /** Artist */
+            artist: string;
+            /** Album */
+            album: string | null;
+            /** Album Artist */
+            album_artist: string | null;
+            /** Year */
+            year: number | null;
+            /** Duration Seconds */
+            duration_seconds: number | null;
+            /** Thumbnail Url */
+            thumbnail_url: string | null;
+            /**
+             * Download Status
+             * @enum {string}
+             */
+            download_status: "unknown" | "missing" | "queued" | "downloaded" | "failed" | "replacing";
+            /** Available Locally */
+            available_locally: boolean;
+            /** Last Error */
+            last_error: string | null;
+            /** Codec */
+            codec: string | null;
+            /** Bitrate Kbps */
+            bitrate_kbps: number | null;
+            /** Sample Rate Hz */
+            sample_rate_hz: number | null;
+            /** Channels */
+            channels: number | null;
+            /** Measured At */
+            measured_at: string | null;
+            /** Downloaded At */
+            downloaded_at: string | null;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+        };
+        /**
+         * TrackPageResponse
+         * @description A bounded ordered page of effective playlist rows.
+         */
+        TrackPageResponse: {
+            /** Items */
+            items: components["schemas"]["TrackItem"][];
+            /** Total */
+            total: number;
+            /** Offset */
+            offset: number;
+            /** Limit */
+            limit: number;
         };
         /** ValidationError */
         ValidationError: {
@@ -1389,89 +1826,44 @@ export interface operations {
             };
         };
     };
-    sync_all_subscriptions_api_subscriptions_sync_post: {
-        parameters: {
-            query?: {
-                no_cache?: boolean;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["SyncResponse"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    list_subscriptions_api_subscriptions_get: {
-        parameters: {
-            query?: {
-                enabled?: boolean | null;
-                type?: components["schemas"]["SubscriptionType"] | null;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["SubscriptionListResponse"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    create_subscription_api_subscriptions_post: {
+    catalog_all_api_subscriptions_catalog_post: {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["SubscriptionCreate"];
-            };
-        };
+        requestBody?: never;
         responses: {
             /** @description Successful Response */
-            201: {
+            202: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["SubscriptionResponse"];
+                    "application/json": components["schemas"]["CatalogBootstrapResponse"];
+                };
+            };
+        };
+    };
+    get_subscription_overview_api_subscriptions__subscription_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                subscription_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SubscriptionOverview"];
                 };
             };
             /** @description Validation Error */
@@ -1549,6 +1941,234 @@ export interface operations {
             };
         };
     };
+    list_subscription_tracks_api_subscriptions__subscription_id__tracks_get: {
+        parameters: {
+            query?: {
+                q?: string | null;
+                status?: ("unknown" | "missing" | "queued" | "downloaded" | "failed" | "replacing") | null;
+                quality_below?: number | null;
+                offset?: number;
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                subscription_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TrackPageResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    catalog_subscription_api_subscriptions__subscription_id__catalog_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                subscription_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JobActionResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    download_track_api_subscriptions__subscription_id__tracks__video_id__download_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                subscription_id: string;
+                video_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JobActionResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    redownload_track_api_subscriptions__subscription_id__tracks__video_id__redownload_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                subscription_id: string;
+                video_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JobActionResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    sync_all_subscriptions_api_subscriptions_sync_post: {
+        parameters: {
+            query?: {
+                no_cache?: boolean;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SyncResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_subscriptions_api_subscriptions_get: {
+        parameters: {
+            query?: {
+                enabled?: boolean | null;
+                type?: components["schemas"]["SubscriptionType"] | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SubscriptionOverviewList"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_subscription_api_subscriptions_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SubscriptionCreate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SubscriptionResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     sync_subscription_api_subscriptions__subscription_id__sync_post: {
         parameters: {
             query?: {
@@ -1598,6 +2218,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SchedulerStatus"];
+                };
+            };
+        };
+    };
+    backup_status_api_status_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BackupStatusResponse"];
                 };
             };
         };
