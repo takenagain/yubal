@@ -23,7 +23,7 @@ from sqlmodel import Session, SQLModel
 from yubal_api.db.engine import create_db_engine
 from yubal_api.db.subscription import Subscription, SubscriptionType
 from yubal_api.db.subscription_repository import SubscriptionRepository
-from yubal_api.db.track import TrackRecord
+from yubal_api.db.track import SubscriptionTrackRecord, TrackRecord
 from yubal_api.db.track_repository import CatalogTrack, TrackRepository
 from yubal_api.domain.enums import JobStatus
 from yubal_api.domain.job import ContentInfo
@@ -248,6 +248,49 @@ def _track_ids(response: Any) -> list[str]:
     return [item["video_id"] for item in response.json()["items"]]
 
 
+def _seed_large_membership(library_api: LibraryAPI) -> None:
+    """Replace the primary fixture with 550 rows and three late filter matches."""
+    low_quality_path = "Large Artist/Late Quality/large000540.opus"
+    _write_media(library_api.data, low_quality_path)
+    library_api.tracks.replace_membership(library_api.subscription_id, [])
+    with Session(library_api.engine) as session, session.begin():
+        for position in range(1, 551):
+            video_id = f"large{position:06d}"
+            is_low_quality = position == 540
+            session.add(
+                TrackRecord(
+                    video_id=video_id,
+                    title=(
+                        "Late Search Needle"
+                        if position == 525
+                        else f"Large Track {position}"
+                    ),
+                    artist="Large Artist",
+                    download_status=(
+                        "failed"
+                        if position == 530
+                        else "downloaded"
+                        if is_low_quality
+                        else "unknown"
+                    ),
+                    output_path=low_quality_path if is_low_quality else None,
+                    codec="opus" if is_low_quality else None,
+                    bitrate_kbps=96.0 if is_low_quality else None,
+                    sample_rate_hz=48000 if is_low_quality else None,
+                    channels=2 if is_low_quality else None,
+                )
+            )
+        session.flush()
+        for position in range(1, 551):
+            session.add(
+                SubscriptionTrackRecord(
+                    subscription_id=library_api.subscription_id,
+                    position=position,
+                    video_id=f"large{position:06d}",
+                )
+            )
+
+
 def test_subscription_detail_reports_all_effective_catalog_count_buckets(
     library_api: LibraryAPI,
 ) -> None:
@@ -436,6 +479,55 @@ def test_tracks_are_ordered_paginated_and_repeated_occurrences_count(
     assert body["limit"] == 5
     assert [item["position"] for item in body["items"]] == [4, 5, 6, 7, 8]
     assert _track_ids(response).count(HIGH_VIDEO) == 2
+
+
+def test_large_subscription_detail_and_track_page_count_every_membership(
+    library_api: LibraryAPI,
+) -> None:
+    """An implicit repository page limit must not cap detail totals or late pages."""
+    _seed_large_membership(library_api)
+
+    detail = library_api.client.get(f"/api/subscriptions/{library_api.subscription_id}")
+    page = library_api.client.get(
+        f"/api/subscriptions/{library_api.subscription_id}/tracks",
+        params={"offset": 520, "limit": 10},
+    )
+
+    assert detail.status_code == 200
+    assert detail.json()["catalog_counts"]["total"] == 550
+    assert page.status_code == 200
+    assert page.json()["total"] == 550
+    assert page.json()["offset"] == 520
+    assert page.json()["limit"] == 10
+    assert [item["position"] for item in page.json()["items"]] == list(range(521, 531))
+
+
+@pytest.mark.parametrize(
+    ("params", "expected_position"),
+    [
+        ({"q": "late search needle"}, 525),
+        ({"status": "failed"}, 530),
+        ({"quality_below": 150}, 540),
+    ],
+)
+def test_large_subscription_filters_include_matches_after_first_repository_page(
+    library_api: LibraryAPI,
+    params: dict[str, str | int],
+    expected_position: int,
+) -> None:
+    """Search, effective status, and quality filters must inspect all memberships."""
+    _seed_large_membership(library_api)
+
+    response = library_api.client.get(
+        f"/api/subscriptions/{library_api.subscription_id}/tracks",
+        params={**params, "limit": 1},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["total"] == 1
+    assert [item["position"] for item in response.json()["items"]] == [
+        expected_position
+    ]
 
 
 def test_track_response_hides_storage_paths_and_exposes_local_availability(

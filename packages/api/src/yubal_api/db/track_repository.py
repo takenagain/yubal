@@ -259,6 +259,18 @@ class TrackRepository:
                 limit=query.limit,
             )
 
+    def list_subscription_tracks_unbounded(
+        self,
+        subscription_id: UUID,
+    ) -> list[SubscriptionTrack]:
+        """Return every ordered membership when callers must inspect local state."""
+        statement = self._filtered_statement(
+            subscription_id,
+            TrackQuery(),
+        ).order_by(col(SubscriptionTrackRecord.position))
+        with Session(self._engine) as session:
+            return [self._joined_track(*row) for row in session.exec(statement).all()]
+
     def list_all_subscription_tracks(self) -> list[SubscriptionTrack]:
         """Return every ordered membership in one query for bulk overviews."""
         statement = (

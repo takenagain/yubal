@@ -249,7 +249,7 @@ class LibraryService:
         subscription = self._subscriptions.get(subscription_id)
         if subscription is None:
             raise SubscriptionNotFoundError(subscription_id)
-        memberships = self._tracks.list_subscription_tracks(subscription_id).items
+        memberships = self._tracks.list_subscription_tracks_unbounded(subscription_id)
         jobs = [
             job
             for job in self._jobs.get_all()
@@ -272,7 +272,9 @@ class LibraryService:
             raise SubscriptionNotFoundError(subscription_id)
         effective = [
             self._effective_track(track)
-            for track in self._tracks.list_subscription_tracks(subscription_id).items
+            for track in self._tracks.list_subscription_tracks_unbounded(
+                subscription_id
+            )
         ]
         if q:
             needle = q.casefold()
