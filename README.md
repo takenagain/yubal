@@ -138,6 +138,11 @@ Catalog work uses the same durable, serial queue as downloads. Open
 for the watcher-equivalent operational view. A low measured bitrate is a local file
 fact, not proof that a cookie was rejected.
 
+When adding a subscription manually, leave **Max tracks** blank for an uncapped
+saved playlist such as Liked Music. Enter a positive limit only when truncation is
+intentional; generated mixes should receive their configured safety cap during
+discovery.
+
 Individual Redownload jobs stage and probe their candidate on the library
 filesystem. The original audio and lyrics are retained until the replacement job is
 durably completed; cancellation, failure, or restart recovery rolls the transaction
