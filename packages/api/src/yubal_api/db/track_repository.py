@@ -293,6 +293,32 @@ class TrackRepository:
             records = session.exec(select(TrackRecord)).all()
             return [self._detached_track(record) for record in records]
 
+    def list_measured_tracks_newest_first(
+        self,
+        *,
+        offset: int = 0,
+        limit: int = 100,
+    ) -> list[TrackRecord]:
+        """Return one bounded page of measured tracks in deterministic recency order."""
+        if offset < 0:
+            raise ValueError("offset must be non-negative")
+        if limit < 1:
+            raise ValueError("limit must be positive")
+        statement = (
+            select(TrackRecord)
+            .where(col(TrackRecord.measured_at).is_not(None))
+            .order_by(
+                col(TrackRecord.measured_at).desc(),
+                col(TrackRecord.video_id),
+            )
+            .offset(offset)
+            .limit(limit)
+        )
+        with Session(self._engine) as session:
+            return [
+                self._detached_track(record) for record in session.exec(statement).all()
+            ]
+
     def catalog_counts(self, subscription_id: UUID | None = None) -> CatalogCounts:
         """Count canonical tracks by their persisted download result state."""
         statement = select(TrackRecord)

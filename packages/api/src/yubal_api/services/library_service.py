@@ -2,7 +2,6 @@
 
 import re
 from collections import defaultdict
-from datetime import datetime
 from enum import StrEnum
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import cast
@@ -14,7 +13,6 @@ from yubal_api.api.exceptions import (
 )
 from yubal_api.db.subscription import Subscription, SubscriptionType
 from yubal_api.db.subscription_repository import SubscriptionRepository
-from yubal_api.db.track import TrackRecord
 from yubal_api.db.track_repository import SubscriptionTrack, TrackRepository
 from yubal_api.domain.enums import JobStatus
 from yubal_api.domain.job import Job
@@ -41,6 +39,7 @@ _RUNNING = {
 }
 _ERROR_INPUT_LIMIT = 4_096
 _ERROR_SUMMARY_LIMIT = 80
+_LATEST_QUALITY_PAGE_SIZE = 100
 
 
 class _ErrorSummary(StrEnum):
@@ -345,30 +344,29 @@ class LibraryService:
 
     def latest_quality(self) -> LatestQualityStatus | None:
         """Return the newest measurement whose persisted file is still usable."""
-        measured = sorted(
-            (
-                track
-                for track in self._tracks.list_tracks()
-                if track.measured_at is not None
-                and self._usable_file(track.output_path) is not None
-            ),
-            key=self._measurement_time,
-            reverse=True,
-        )
-        if not measured:
-            return None
-        track = measured[0]
-        assert track.measured_at is not None
-        return LatestQualityStatus(
-            video_id=track.video_id,
-            title=track.title,
-            artist=track.artist,
-            codec=track.codec,
-            bitrate_kbps=track.bitrate_kbps,
-            sample_rate_hz=track.sample_rate_hz,
-            channels=track.channels,
-            measured_at=track.measured_at,
-        )
+        offset = 0
+        while True:
+            page = self._tracks.list_measured_tracks_newest_first(
+                offset=offset,
+                limit=_LATEST_QUALITY_PAGE_SIZE,
+            )
+            for track in page:
+                if self._usable_file(track.output_path) is None:
+                    continue
+                assert track.measured_at is not None
+                return LatestQualityStatus(
+                    video_id=track.video_id,
+                    title=track.title,
+                    artist=track.artist,
+                    codec=track.codec,
+                    bitrate_kbps=track.bitrate_kbps,
+                    sample_rate_hz=track.sample_rate_hz,
+                    channels=track.channels,
+                    measured_at=track.measured_at,
+                )
+            if len(page) < _LATEST_QUALITY_PAGE_SIZE:
+                return None
+            offset += len(page)
 
     def _subscription_overview(
         self,
@@ -476,12 +474,6 @@ class LibraryService:
         except (OSError, RuntimeError, ValueError):
             return None
         return resolved
-
-    @staticmethod
-    def _measurement_time(track: TrackRecord) -> datetime:
-        """Return a non-null measurement key after the caller's filter."""
-        assert track.measured_at is not None
-        return track.measured_at
 
     @staticmethod
     def _sanitize_error(error: str | None) -> str | None:

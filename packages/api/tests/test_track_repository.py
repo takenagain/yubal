@@ -463,6 +463,30 @@ def test_list_subscription_tracks_filters_counts_and_paginates(
     assert (page.total, page.offset, page.limit) == (3, 1, 1)
 
 
+def test_list_measured_tracks_newest_first_filters_orders_and_pages(
+    track_repository: TrackRepository,
+) -> None:
+    """The status lookup reads only its requested newest measured DB page."""
+    for video_id in ("oldest", "middle", "newest", "unmeasured"):
+        track_repository.upsert_track(catalog_track(video_id, 1))
+    for video_id, hour in (("oldest", 14), ("middle", 15), ("newest", 16)):
+        track_repository.update_download_result(
+            video_id,
+            status="downloaded",
+            output_path=f"Artist/Album/{video_id}.opus",
+            measured_at=datetime(2026, 7, 27, hour, tzinfo=UTC),
+        )
+
+    first_page = track_repository.list_measured_tracks_newest_first(limit=2)
+    second_row = track_repository.list_measured_tracks_newest_first(
+        offset=1,
+        limit=1,
+    )
+
+    assert [track.video_id for track in first_page] == ["newest", "middle"]
+    assert [track.video_id for track in second_row] == ["middle"]
+
+
 def test_catalog_counts_report_global_and_subscription_download_states(
     track_repository: TrackRepository,
 ) -> None:

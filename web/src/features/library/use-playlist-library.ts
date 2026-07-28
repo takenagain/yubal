@@ -22,6 +22,7 @@ import {
   type TrackAction,
   type TrackFilter,
 } from "./library-model";
+import { scheduleLibraryFallbackRefresh } from "./fallback-refresh";
 import { LatestRequestGate } from "./request-gate";
 import {
   initialTrackActionState,
@@ -29,7 +30,6 @@ import {
   reduceTrackActions,
 } from "./track-action-state";
 
-export const OVERVIEW_POLL_INTERVAL_MS = 15_000;
 export const TRACK_ACTION_SSE_TIMEOUT_MS = 15_000;
 
 export function usePlaylistLibrary(subscriptionId: string, jobs: Job[]) {
@@ -62,11 +62,9 @@ export function usePlaylistLibrary(subscriptionId: string, jobs: Job[]) {
   );
 
   useEffect(() => {
-    const interval = window.setInterval(
-      () => setOverviewPollVersion((value) => value + 1),
-      OVERVIEW_POLL_INTERVAL_MS,
+    return scheduleLibraryFallbackRefresh(() =>
+      setOverviewPollVersion((value) => value + 1),
     );
-    return () => window.clearInterval(interval);
   }, [subscriptionId]);
 
   useEffect(() => {

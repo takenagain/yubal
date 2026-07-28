@@ -28,7 +28,7 @@ export async function listSubscriptions(
 
 export async function addSubscription(
   url: string,
-  maxItems?: number,
+  maxItems: number | null,
 ): Promise<AddSubscriptionResult> {
   const { data, error, response } = await api.POST("/subscriptions", {
     body: { url, max_items: maxItems },

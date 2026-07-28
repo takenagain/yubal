@@ -198,7 +198,7 @@ export function SubscriptionsTable({
   );
 
   return (
-    <Table>
+    <Table aria-label="YouTube Music subscriptions">
       <TableHeader columns={columns}>
         {(column) => (
           <TableColumn

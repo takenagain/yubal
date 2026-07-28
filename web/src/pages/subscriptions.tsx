@@ -1,5 +1,6 @@
 import { UrlInput } from "@/components/common/url-input";
 import { SubscriptionCard } from "@/features/subscriptions/subscription-card";
+import { parseSubscriptionCapInput } from "@/features/subscriptions/subscription-form-model";
 import { SubscriptionsTable } from "@/features/subscriptions/subscriptions-table";
 import { useSubscriptions } from "@/features/subscriptions/use-subscriptions";
 import { useScheduleCountdown } from "@/hooks/use-schedule-countdown";
@@ -16,11 +17,48 @@ import {
 } from "lucide-react";
 import { useState } from "react";
 
-const DEFAULT_MAX_ITEMS = 100;
+interface SubscriptionCapInputProps {
+  value: string;
+  onChange: (value: string) => void;
+  disabled?: boolean;
+}
+
+export function SubscriptionCapInput({
+  value,
+  onChange,
+  disabled,
+}: SubscriptionCapInputProps) {
+  const parsed = parseSubscriptionCapInput(value);
+
+  return (
+    <Tooltip content="Max tracks to sync per run" offset={14}>
+      <Input
+        type="number"
+        value={value}
+        onValueChange={onChange}
+        isDisabled={disabled}
+        isInvalid={!parsed.isValid}
+        min={1}
+        max={10000}
+        step={1}
+        radius="lg"
+        aria-label="Maximum tracks per sync (optional)"
+        description="Leave blank to sync all tracks"
+        errorMessage={parsed.errorMessage}
+        placeholder="All tracks"
+        startContent={<HashIcon className="text-foreground-400 h-4 w-4" />}
+        classNames={{
+          base: "w-56",
+          input: "font-mono",
+        }}
+      />
+    </Tooltip>
+  );
+}
 
 export function SubscriptionsPage() {
   const [url, setUrl] = useState("");
-  const [maxItems, setMaxItems] = useState(DEFAULT_MAX_ITEMS);
+  const [maxItems, setMaxItems] = useState("");
   const [isAdding, setIsAdding] = useState(false);
   const {
     subscriptions,
@@ -35,14 +73,15 @@ export function SubscriptionsPage() {
   } = useSubscriptions();
   const [isSyncing, setIsSyncing] = useState(false);
 
-  const canAdd = isValidUrl(url);
+  const parsedMaxItems = parseSubscriptionCapInput(maxItems);
+  const canAdd = isValidUrl(url) && parsedMaxItems.isValid;
   const isEmpty = subscriptions.length == 0;
   const canSyncAll = !isEmpty && !isSyncing && !isLoading;
 
   const handleAdd = async () => {
-    if (!canAdd) return;
+    if (!isValidUrl(url) || !parsedMaxItems.isValid) return;
     setIsAdding(true);
-    const success = await addSubscription(url.trim(), maxItems);
+    const success = await addSubscription(url.trim(), parsedMaxItems.maxItems);
     if (success) {
       setUrl("");
     }
@@ -81,25 +120,11 @@ export function SubscriptionsPage() {
             placeholder="Playlist URL to sync automatically"
           />
         </div>
-        <Tooltip content="Max tracks to sync per run" offset={14}>
-          <Input
-            type="number"
-            value={String(maxItems)}
-            onChange={(e) => {
-              const value = parseInt(e.target.value, 10);
-              if (!Number.isNaN(value) && value >= 1) setMaxItems(value);
-            }}
-            min={1}
-            max={10000}
-            radius="lg"
-            placeholder="Max"
-            startContent={<HashIcon className="text-foreground-400 h-4 w-4" />}
-            classNames={{
-              base: "w-24",
-              input: "font-mono",
-            }}
-          />
-        </Tooltip>
+        <SubscriptionCapInput
+          value={maxItems}
+          onChange={setMaxItems}
+          disabled={isAdding}
+        />
         <Button
           color="primary"
           radius="lg"

@@ -10,19 +10,18 @@ import {
   type Subscription,
 } from "@/api/subscriptions";
 import { subscriptionListRefreshKey } from "@/features/library/library-model";
+import { scheduleLibraryFallbackRefresh } from "@/features/library/fallback-refresh";
 import { LatestRequestGate } from "@/features/library/request-gate";
 import { useJobs } from "@/features/jobs/jobs-context";
 import { showErrorToast, showSuccessToast } from "@/lib/toast";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-
-export const SUBSCRIPTION_POLL_INTERVAL_MS = 15_000;
 
 export interface UseSubscriptionsResult {
   subscriptions: Subscription[];
   schedulerStatus: SchedulerStatus | null;
   isLoading: boolean;
   error: string | null;
-  addSubscription: (url: string, maxItems?: number) => Promise<boolean>;
+  addSubscription: (url: string, maxItems: number | null) => Promise<boolean>;
   updateSubscription: (
     id: string,
     updates: { enabled?: boolean },
@@ -64,7 +63,7 @@ export function useSubscriptions(): UseSubscriptionsResult {
   }, []);
 
   const addSubscription = useCallback(
-    async (url: string, maxItems?: number): Promise<boolean> => {
+    async (url: string, maxItems: number | null): Promise<boolean> => {
       const result = await addSubscriptionApi(url, maxItems);
       if (!result.success) {
         showErrorToast("Failed to add subscription", result.error);
@@ -135,11 +134,9 @@ export function useSubscriptions(): UseSubscriptionsResult {
   }, []);
 
   useEffect(() => {
-    const interval = window.setInterval(
-      () => setPollVersion((value) => value + 1),
-      SUBSCRIPTION_POLL_INTERVAL_MS,
+    return scheduleLibraryFallbackRefresh(() =>
+      setPollVersion((value) => value + 1),
     );
-    return () => window.clearInterval(interval);
   }, []);
 
   useEffect(() => {
