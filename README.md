@@ -63,6 +63,12 @@ When downloading a playlist, each track lives in its album folder; the M3U file 
 ## ✨ Features
 
 - **Web UI** — Real-time progress, job queue, works on mobile
+- **Durable queue** — Pending and interrupted work resumes in FIFO order after a
+  container or host restart
+- **Playlist library** — Browse indexed tracks, measured saved-file quality, and
+  queue safe individual Download or Redownload jobs
+- **Backup status** — Watch batch/current-track progress, upcoming jobs, quality
+  guard state, and cookie-age guidance in the browser
 - **Albums, playlists & tracks** — Paste any YouTube Music link, get organized files
 - **Scheduled sync** — Subscribe to playlists; new tracks appear in your library automatically
 - **Smart deduplication** — Same track across 10 playlists? Stored once, referenced everywhere
@@ -119,37 +125,60 @@ docker compose up -d
 # Open http://localhost:8000
 ```
 
+### Build the playlist catalog
+
+After adding subscriptions, enqueue the initial metadata-only catalog:
+
+```bash
+curl -fsS -X POST http://127.0.0.1:8000/api/subscriptions/catalog
+```
+
+Catalog work uses the same durable, serial queue as downloads. Open
+`/playlists` to browse ordered tracks and measured average bitrate, and `/status`
+for the watcher-equivalent operational view. A low measured bitrate is a local file
+fact, not proof that a cookie was rejected.
+
+Individual Redownload jobs stage and probe their candidate on the library
+filesystem. The original audio and lyrics are retained until the replacement job is
+durably completed; cancellation, failure, or restart recovery rolls the transaction
+back.
+
+Run only one Yubal instance against a given library/database pair, and treat every
+account with rename permission in the library root as a trusted co-writer. Transaction
+directories are private and path/device checked, but they are not a sandbox against
+an authorized writer deliberately moving or forging `.yubal-*` entries.
+
 > **Unraid?** Use the [community Docker template](https://github.com/SerpentDrago/UnraidDockerTemplates/tree/main/yubal) by [@SerpentDrago](https://github.com/SerpentDrago) ([unraid forum thread](https://forums.unraid.net/topic/197157-support-yubal-self-hosted-youtube-music-downloader/)).
 
 ## ⚙️ Configuration
 
-| Variable                        | Description                                       | Default (Docker) |
-| ------------------------------- | ------------------------------------------------- | ---------------- |
-| `PUID`                          | User ID for file ownership                        | `1000`           |
-| `PGID`                          | Group ID for file ownership                       | `1000`           |
-| `YUBAL_AUDIO_FORMAT`            | `opus`, `mp3`, or `m4a`                           | `opus`           |
-| `YUBAL_AUDIO_QUALITY`           | Transcode quality (0=best, 10=worst)              | `0`              |
-| `YUBAL_SCHEDULER_ENABLED`       | Enable automatic scheduled sync                   | `true`           |
-| `YUBAL_SCHEDULER_CRON`          | Cron schedule for auto-sync                       | `0 0 * * *`      |
-| `YUBAL_FETCH_LYRICS`            | Fetch lyrics from lrclib.net                      | `true`           |
-| `YUBAL_YTMUSIC_LYRICS_FALLBACK` | Fall back to YouTube Music lyrics on lrclib miss  | `true`           |
-| `YUBAL_DOWNLOAD_UGC`            | Download user-generated content to `_Unofficial/` | `false`          |
-| `YUBAL_REPLAYGAIN`              | Apply track gain; album gain for complete albums  | `true`           |
-| `YUBAL_JOB_TIMEOUT_SECONDS`     | Job execution timeout in seconds                  | `1800`           |
-| `YUBAL_YTDLP_SLEEP_REQUESTS_SECONDS` | Pause between yt-dlp metadata requests        | `0`              |
-| `YUBAL_YTDLP_SLEEP_INTERVAL_SECONDS` | Minimum randomized pause before each download | `0`              |
-| `YUBAL_YTDLP_MAX_SLEEP_INTERVAL_SECONDS` | Maximum randomized pause before each download | `0`           |
-| `YUBAL_YTDLP_MAX_RETRIES`       | Retries for transient download failures           | `3`              |
-| `YUBAL_YTDLP_RETRY_BACKOFF_BASE_SECONDS` | Initial transient-error retry delay        | `1`              |
-| `YUBAL_YTDLP_RETRY_BACKOFF_MAX_SECONDS` | Maximum transient-error retry delay        | `30`             |
-| `YUBAL_YTMUSICAPI_SLEEP_MIN_SECONDS` | Minimum randomized pause before API requests | `0`           |
-| `YUBAL_YTMUSICAPI_SLEEP_MAX_SECONDS` | Maximum randomized pause before API requests | `0`           |
-| `YUBAL_YTMUSICAPI_REQUEST_TIMEOUT_SECONDS` | Timeout for each API request            | `30`             |
-| `YUBAL_YTMUSICAPI_MAX_RETRIES` | Retries for API 429/5xx responses                 | `3`              |
-| `YUBAL_YTMUSICAPI_RETRY_BACKOFF_BASE_SECONDS` | Initial API retry delay             | `1`              |
-| `YUBAL_YTMUSICAPI_RETRY_BACKOFF_MAX_SECONDS` | Maximum API retry delay             | `30`             |
-| `YUBAL_BASE_PATH`               | URL base path for reverse proxy subfolder         | —                |
-| `YUBAL_TZ`                      | Timezone (IANA format)                            | `UTC`            |
+| Variable                                      | Description                                       | Default (Docker) |
+| --------------------------------------------- | ------------------------------------------------- | ---------------- |
+| `PUID`                                        | User ID for file ownership                        | `1000`           |
+| `PGID`                                        | Group ID for file ownership                       | `1000`           |
+| `YUBAL_AUDIO_FORMAT`                          | `opus`, `mp3`, or `m4a`                           | `opus`           |
+| `YUBAL_AUDIO_QUALITY`                         | Transcode quality (0=best, 10=worst)              | `0`              |
+| `YUBAL_SCHEDULER_ENABLED`                     | Enable automatic scheduled sync                   | `true`           |
+| `YUBAL_SCHEDULER_CRON`                        | Cron schedule for auto-sync                       | `0 0 * * *`      |
+| `YUBAL_FETCH_LYRICS`                          | Fetch lyrics from lrclib.net                      | `true`           |
+| `YUBAL_YTMUSIC_LYRICS_FALLBACK`               | Fall back to YouTube Music lyrics on lrclib miss  | `true`           |
+| `YUBAL_DOWNLOAD_UGC`                          | Download user-generated content to `_Unofficial/` | `false`          |
+| `YUBAL_REPLAYGAIN`                            | Apply track gain; album gain for complete albums  | `true`           |
+| `YUBAL_JOB_TIMEOUT_SECONDS`                   | Job execution timeout in seconds                  | `1800`           |
+| `YUBAL_YTDLP_SLEEP_REQUESTS_SECONDS`          | Pause between yt-dlp metadata requests            | `0`              |
+| `YUBAL_YTDLP_SLEEP_INTERVAL_SECONDS`          | Minimum randomized pause before each download     | `0`              |
+| `YUBAL_YTDLP_MAX_SLEEP_INTERVAL_SECONDS`      | Maximum randomized pause before each download     | `0`              |
+| `YUBAL_YTDLP_MAX_RETRIES`                     | Retries for transient download failures           | `3`              |
+| `YUBAL_YTDLP_RETRY_BACKOFF_BASE_SECONDS`      | Initial transient-error retry delay               | `1`              |
+| `YUBAL_YTDLP_RETRY_BACKOFF_MAX_SECONDS`       | Maximum transient-error retry delay               | `30`             |
+| `YUBAL_YTMUSICAPI_SLEEP_MIN_SECONDS`          | Minimum randomized pause before API requests      | `0`              |
+| `YUBAL_YTMUSICAPI_SLEEP_MAX_SECONDS`          | Maximum randomized pause before API requests      | `0`              |
+| `YUBAL_YTMUSICAPI_REQUEST_TIMEOUT_SECONDS`    | Timeout for each API request                      | `30`             |
+| `YUBAL_YTMUSICAPI_MAX_RETRIES`                | Retries for API 429/5xx responses                 | `3`              |
+| `YUBAL_YTMUSICAPI_RETRY_BACKOFF_BASE_SECONDS` | Initial API retry delay                           | `1`              |
+| `YUBAL_YTMUSICAPI_RETRY_BACKOFF_MAX_SECONDS`  | Maximum API retry delay                           | `30`             |
+| `YUBAL_BASE_PATH`                             | URL base path for reverse proxy subfolder         | —                |
+| `YUBAL_TZ`                                    | Timezone (IANA format)                            | `UTC`            |
 
 <details>
 <summary>All options</summary>
@@ -221,7 +250,12 @@ M3U playlists are not supported ([pending PR](https://github.com/sentriz/gonic/p
 Need age-restricted content, private playlists, your **Liked Music** (`list=LM`), or Premium quality? Add your cookies:
 
 1. Export `https://www.youtube.com/` cookies with a browser extension ([yt-dlp guide](https://github.com/yt-dlp/yt-dlp/wiki/FAQ#how-do-i-pass-cookies-to-yt-dlp))
-2. Place at `config/ytdlp/cookies.txt` or upload via the web UI
+2. Place the export at `config/ytdlp/cookies.txt` with mode `0600`
+
+The Status page shows a conservative 6–12-hour range derived from the file's
+modification time. Its refresh control is an intentionally disabled placeholder;
+replace the file manually and a later status poll will pick up the new timestamp.
+The estimate is not the cookie's real expiry.
 
 > [!CAUTION]
 > Cookie usage may trigger stricter rate limiting and could put your account at risk. See [#3](https://github.com/guillevc/yubal/issues/3) and [yt-dlp wiki](https://github.com/yt-dlp/yt-dlp/wiki/Extractors#youtube).

@@ -1,8 +1,12 @@
 import { api } from "./client";
+import {
+  listSubscriptionOverviews,
+  type SubscriptionOverview,
+} from "./dashboard";
 import { errorMessage } from "./errors";
 import type { components } from "./schema";
 
-export type Subscription = components["schemas"]["SubscriptionResponse"];
+export type Subscription = SubscriptionOverview;
 export type SchedulerStatus = components["schemas"]["SchedulerStatus"];
 
 type AddSubscriptionResult =
@@ -15,9 +19,10 @@ type SyncResult =
 
 // --- Subscriptions ---
 
-export async function listSubscriptions(): Promise<Subscription[]> {
-  const { data, error } = await api.GET("/subscriptions");
-  if (error) return [];
+export async function listSubscriptions(
+  signal?: AbortSignal,
+): Promise<Subscription[]> {
+  const data = await listSubscriptionOverviews(signal);
   return data.items;
 }
 
@@ -45,13 +50,12 @@ export async function addSubscription(
 export async function updateSubscription(
   id: string,
   updates: { enabled?: boolean },
-): Promise<Subscription | null> {
-  const { data, error } = await api.PATCH("/subscriptions/{subscription_id}", {
+): Promise<boolean> {
+  const { error } = await api.PATCH("/subscriptions/{subscription_id}", {
     params: { path: { subscription_id: id } },
     body: updates,
   });
-  if (error) return null;
-  return data;
+  return !error;
 }
 
 export async function deleteSubscription(id: string): Promise<boolean> {

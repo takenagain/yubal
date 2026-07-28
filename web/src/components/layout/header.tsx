@@ -4,6 +4,7 @@ import { CookieDropdown } from "@/features/cookies/cookie-dropdown";
 import { useCookies } from "@/features/cookies/use-cookies";
 import { useJobs } from "@/features/jobs/jobs-context";
 import { useVersionCheck } from "@/hooks/use-version-check";
+import { appRoutePaths } from "@/route-paths";
 import {
   Button,
   Chip,
@@ -21,14 +22,28 @@ import {
   Disc3Icon,
   DownloadIcon,
   ListMusicIcon,
+  RadioTowerIcon,
   RocketIcon,
   StarIcon,
 } from "lucide-react";
 import { useEffect, useState } from "react";
 
 const navItems = [
-  { label: "Downloads", startIcon: DownloadIcon, href: "/" },
-  { label: "My playlists", startIcon: ListMusicIcon, href: "/playlists" },
+  {
+    label: "Downloads",
+    startIcon: DownloadIcon,
+    href: appRoutePaths.downloads,
+  },
+  {
+    label: "Status",
+    startIcon: RadioTowerIcon,
+    href: appRoutePaths.status,
+  },
+  {
+    label: "My playlists",
+    startIcon: ListMusicIcon,
+    href: appRoutePaths.playlists,
+  },
 ];
 
 export function Header() {
@@ -49,7 +64,9 @@ export function Header() {
   const { hasActiveJobs } = useJobs();
 
   useEffect(() => {
-    listSubscriptions().then((subs) => setSubscriptionCount(subs.length));
+    listSubscriptions()
+      .then((subs) => setSubscriptionCount(subs.length))
+      .catch(() => setSubscriptionCount(0));
   }, []);
 
   return (
@@ -83,7 +100,11 @@ export function Header() {
           <NavbarItem
             key={item.href}
             className="group"
-            isActive={currentPath === item.href}
+            isActive={
+              item.href === "/playlists"
+                ? currentPath.startsWith("/playlists")
+                : currentPath === item.href
+            }
           >
             <Link
               to={item.href}
@@ -170,7 +191,14 @@ export function Header() {
       {/* Mobile menu */}
       <NavbarMenu>
         {navItems.map((item) => (
-          <NavbarMenuItem key={item.href} isActive={currentPath === item.href}>
+          <NavbarMenuItem
+            key={item.href}
+            isActive={
+              item.href === "/playlists"
+                ? currentPath.startsWith("/playlists")
+                : currentPath === item.href
+            }
+          >
             <Link
               to={item.href}
               onClick={() => setIsMenuOpen(false)}

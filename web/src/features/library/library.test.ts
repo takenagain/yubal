@@ -2,9 +2,13 @@ import { describe, expect, test } from "bun:test";
 import {
   actionForTrack,
   buildTrackQuery,
+  clampTrackPageOffset,
   findActiveTrackJob,
+  formatTrackPageRange,
   formatQuality,
   isLowQuality,
+  subscriptionListRefreshKey,
+  subscriptionOverviewRefreshKey,
 } from "./library-model";
 
 describe("buildTrackQuery", () => {
@@ -162,6 +166,114 @@ describe("track actions", () => {
 
     expect(findActiveTrackJob(jobs, "shared-video")?.id).toBe(
       "other-playlist-track",
+    );
+  });
+});
+
+describe("pagination", () => {
+  test("clamps an offset to the last real page when totals shrink", () => {
+    expect(clampTrackPageOffset(45, 200, 100)).toBe(0);
+    expect(clampTrackPageOffset(245, 300, 100)).toBe(200);
+    expect(clampTrackPageOffset(0, 300, 100)).toBe(0);
+  });
+
+  test("never formats an impossible item range", () => {
+    expect(
+      formatTrackPageRange({
+        items: [],
+        total: 45,
+        offset: 200,
+        limit: 100,
+      }),
+    ).toBe("0 of 45");
+    expect(
+      formatTrackPageRange({
+        items: [{ position: 101 }],
+        total: 101,
+        offset: 100,
+        limit: 100,
+      }),
+    ).toBe("101–101 of 101");
+    expect(
+      formatTrackPageRange({ items: [], total: 0, offset: 0, limit: 100 }),
+    ).toBe("0 tracks");
+  });
+});
+
+describe("subscription overview refresh", () => {
+  test("changes only for relevant durable-job lifecycle transitions", () => {
+    const pending = [
+      {
+        id: "relevant",
+        subscription_id: "subscription-a",
+        status: "pending",
+        progress: 0,
+      },
+      {
+        id: "unrelated",
+        subscription_id: "subscription-b",
+        status: "downloading",
+        progress: 10,
+      },
+    ] as const;
+    const active = [
+      { ...pending[0], status: "downloading" as const, progress: 20 },
+      { ...pending[1], progress: 90 },
+    ] as const;
+    const progressOnly = [
+      { ...active[0], progress: 80 },
+      { ...active[1], progress: 95 },
+    ] as const;
+
+    expect(subscriptionOverviewRefreshKey(pending, "subscription-a")).not.toBe(
+      subscriptionOverviewRefreshKey(active, "subscription-a"),
+    );
+    expect(subscriptionOverviewRefreshKey(active, "subscription-a")).toBe(
+      subscriptionOverviewRefreshKey(progressOnly, "subscription-a"),
+    );
+    expect(subscriptionOverviewRefreshKey(pending, "subscription-a")).toBe(
+      subscriptionOverviewRefreshKey(
+        [{ ...pending[0] }, { ...pending[1], status: "completed" }],
+        "subscription-a",
+      ),
+    );
+  });
+
+  test("refreshes the playlist list for lifecycle changes, not progress ticks", () => {
+    const pending = [
+      {
+        id: "job-a",
+        subscription_id: "subscription-a",
+        status: "pending",
+        progress: 0,
+      },
+      {
+        id: "standalone",
+        subscription_id: null,
+        status: "downloading",
+        progress: 10,
+      },
+    ] as const;
+    const active = [
+      { ...pending[0], status: "downloading" as const, progress: 20 },
+      { ...pending[1], progress: 90 },
+    ] as const;
+    const progressOnly = [
+      { ...active[0], progress: 80 },
+      { ...active[1], progress: 95 },
+    ] as const;
+
+    expect(subscriptionListRefreshKey(pending)).not.toBe(
+      subscriptionListRefreshKey(active),
+    );
+    expect(subscriptionListRefreshKey(active)).toBe(
+      subscriptionListRefreshKey(progressOnly),
+    );
+    expect(subscriptionListRefreshKey(pending)).toBe(
+      subscriptionListRefreshKey([
+        pending[0],
+        { ...pending[1], status: "completed" },
+      ]),
     );
   });
 });

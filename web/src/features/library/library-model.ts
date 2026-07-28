@@ -40,6 +40,19 @@ export interface TrackJob {
   status: JobStatus;
 }
 
+export interface SubscriptionJob {
+  id: string;
+  subscription_id: string | null;
+  status: JobStatus;
+}
+
+interface TrackPageRange {
+  items: readonly unknown[];
+  total: number;
+  offset: number;
+  limit: number;
+}
+
 export function buildTrackQuery(input: TrackQueryInput): TrackQuery {
   const query: TrackQuery = {
     offset: input.offset,
@@ -105,4 +118,44 @@ export function findActiveTrackJob<T extends TrackJob>(
   return jobs.find(
     (job) => job.track_video_id === videoId && isActive(job.status),
   );
+}
+
+export function clampTrackPageOffset(
+  total: number,
+  offset: number,
+  limit: number,
+): number {
+  if (total <= 0 || limit <= 0) return 0;
+  const lastPageOffset = Math.floor((total - 1) / limit) * limit;
+  return Math.min(Math.max(0, offset), lastPageOffset);
+}
+
+export function formatTrackPageRange(page: TrackPageRange): string {
+  if (page.total === 0) return "0 tracks";
+  if (page.items.length === 0) return `0 of ${page.total}`;
+
+  const start = Math.min(page.offset + 1, page.total);
+  const end = Math.min(page.offset + page.items.length, page.total);
+  return `${start}–${end} of ${page.total}`;
+}
+
+export function subscriptionOverviewRefreshKey(
+  jobs: readonly SubscriptionJob[],
+  subscriptionId: string,
+): string {
+  return jobs
+    .filter((job) => job.subscription_id === subscriptionId)
+    .map((job) => `${job.id}:${job.status}`)
+    .sort()
+    .join("|");
+}
+
+export function subscriptionListRefreshKey(
+  jobs: readonly SubscriptionJob[],
+): string {
+  return jobs
+    .filter((job) => job.subscription_id !== null)
+    .map((job) => `${job.subscription_id}:${job.id}:${job.status}`)
+    .sort()
+    .join("|");
 }

@@ -1,13 +1,14 @@
 import { api } from "./client";
+import type { Job as DashboardJob } from "./dashboard-contract";
 import type { components } from "./schema";
 
-export type Job = components["schemas"]["Job"];
+export type Job = DashboardJob;
 export type JobStatus = components["schemas"]["JobStatus"];
 
 export type JobEvent =
-  | components["schemas"]["SnapshotEvent"]
-  | components["schemas"]["CreatedEvent"]
-  | components["schemas"]["UpdatedEvent"]
+  | { type: "snapshot"; jobs: Job[] }
+  | { type: "created"; job: Job }
+  | { type: "updated"; job: Job }
   | components["schemas"]["DeletedEvent"]
   | components["schemas"]["ClearedEvent"];
 

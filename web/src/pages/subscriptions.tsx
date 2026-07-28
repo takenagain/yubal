@@ -26,6 +26,7 @@ export function SubscriptionsPage() {
     subscriptions,
     schedulerStatus,
     isLoading,
+    error,
     addSubscription,
     updateSubscription,
     deleteSubscription,
@@ -180,6 +181,14 @@ export function SubscriptionsPage() {
         </div>
       )}
       {/* Subscriptions Table */}
+      {error && (
+        <Alert
+          color="danger"
+          className="mb-4"
+          title="Could not load playlists"
+          description={error}
+        />
+      )}
       <SubscriptionsTable
         subscriptions={subscriptions}
         isLoading={isLoading}

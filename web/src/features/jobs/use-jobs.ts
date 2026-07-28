@@ -9,14 +9,17 @@ import {
 import { basePath } from "@/lib/base-path";
 import { isActive } from "@/lib/job-status";
 import { showErrorToast } from "@/lib/toast";
+import {
+  initialJobsConnectionState,
+  reduceJobsConnectionState,
+} from "./jobs-connection-state";
 
 const SSE_URL = `${basePath}/api/jobs/sse`;
 const RECONNECT_DELAYS = [1000, 2000, 4000, 8000, 16000] as const;
 
 export function useJobsState() {
   const [jobs, setJobs] = useState<Job[]>([]);
-  const [isLoading, setIsLoading] = useState(true);
-  const [isOffline, setIsOffline] = useState(false);
+  const [connection, setConnection] = useState(initialJobsConnectionState);
   const eventSourceRef = useRef<EventSource | null>(null);
   const reconnectAttemptRef = useRef(0);
   const reconnectTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(
@@ -36,7 +39,7 @@ export function useJobsState() {
 
       eventSource.onopen = () => {
         if (!mounted) return;
-        setIsOffline(false);
+        setConnection((state) => reduceJobsConnectionState(state, "opened"));
         reconnectAttemptRef.current = 0;
       };
 
@@ -47,7 +50,9 @@ export function useJobsState() {
         switch (data.type) {
           case "snapshot":
             setJobs([...data.jobs].reverse());
-            setIsLoading(false);
+            setConnection((state) =>
+              reduceJobsConnectionState(state, "snapshot"),
+            );
             break;
           case "created":
           case "updated":
@@ -70,7 +75,7 @@ export function useJobsState() {
 
       eventSource.onerror = () => {
         if (!mounted) return;
-        setIsOffline(true);
+        setConnection((state) => reduceJobsConnectionState(state, "error"));
         eventSource.close();
 
         const delayIndex = Math.min(
@@ -126,8 +131,8 @@ export function useJobsState() {
   return {
     jobs,
     hasActiveJobs,
-    isLoading,
-    isOffline,
+    isLoading: connection.isLoading,
+    isOffline: connection.isOffline,
     startJob,
     cancelJob,
     deleteJob,

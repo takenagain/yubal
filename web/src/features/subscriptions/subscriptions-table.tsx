@@ -1,5 +1,6 @@
 import type { Subscription } from "@/api/subscriptions";
 import { EmptyState } from "@/components/common/empty-state";
+import { CatalogSummary } from "@/features/library/catalog-summary";
 import { useTimeAgo } from "@/hooks/use-time-ago";
 import {
   Button,
@@ -15,12 +16,20 @@ import {
 import {
   InboxIcon,
   ListMusicIcon,
+  Music2Icon,
   RefreshCwIcon,
   Trash2Icon,
 } from "lucide-react";
+import { Link } from "@tanstack/react-router";
 import { useCallback } from "react";
 
-type ColumnKey = "name" | "lastSynced" | "limit" | "enabled" | "actions";
+type ColumnKey =
+  | "name"
+  | "library"
+  | "job"
+  | "lastSynced"
+  | "enabled"
+  | "actions";
 
 function TimeAgo({ dateString }: { dateString: string | null | undefined }) {
   const timeAgo = useTimeAgo(dateString);
@@ -31,8 +40,9 @@ function TimeAgo({ dateString }: { dateString: string | null | undefined }) {
 
 const columns: { name: string; key: ColumnKey }[] = [
   { name: "PLAYLIST", key: "name" },
+  { name: "LIBRARY", key: "library" },
+  { name: "JOB", key: "job" },
   { name: "LAST SYNCED", key: "lastSynced" },
-  { name: "LIMIT", key: "limit" },
   { name: "ENABLED", key: "enabled" },
   { name: "ACTIONS", key: "actions" },
 ];
@@ -84,18 +94,59 @@ export function SubscriptionsTable({
                   />
                 </div>
               )}
-              <span className="font-mono text-sm">{subscription.name}</span>
+              <Link
+                to="/playlists/$subscriptionId"
+                params={{ subscriptionId: subscription.id }}
+                className="hover:text-primary font-mono text-sm hover:underline"
+              >
+                {subscription.name}
+              </Link>
+            </div>
+          );
+        }
+        case "library": {
+          const counts = subscription.catalog_counts;
+          return (
+            <div>
+              <CatalogSummary
+                counts={counts}
+                maxItems={subscription.max_items}
+                variant="compact"
+              />
+              <Link
+                to="/playlists/$subscriptionId"
+                params={{ subscriptionId: subscription.id }}
+                className="text-primary text-xs hover:underline"
+              >
+                {counts.downloaded > 0
+                  ? "Review measured quality"
+                  : "Browse catalog"}
+              </Link>
+            </div>
+          );
+        }
+        case "job": {
+          const job = subscription.current_job;
+          const last = subscription.last_completed_job;
+          return (
+            <div className="min-w-24 text-sm">
+              <p className="capitalize">
+                {job?.status.replace("_", " ") ?? "Idle"}
+              </p>
+              {job ? (
+                <p className="text-foreground-500 font-mono text-xs">
+                  {Math.round(job.progress)}%
+                </p>
+              ) : last ? (
+                <p className="text-success text-xs">Last sync completed</p>
+              ) : (
+                <p className="text-foreground-500 text-xs">No completed sync</p>
+              )}
             </div>
           );
         }
         case "lastSynced":
           return <TimeAgo dateString={subscription.last_synced_at} />;
-        case "limit":
-          return (
-            <span className="text-foreground-500 font-mono text-sm">
-              {subscription.max_items ?? "∞"}
-            </span>
-          );
         case "enabled":
           return (
             <Switch
@@ -111,10 +162,19 @@ export function SubscriptionsTable({
         case "actions":
           return (
             <div className="flex items-center justify-center gap-1">
+              <Link
+                to="/playlists/$subscriptionId"
+                params={{ subscriptionId: subscription.id }}
+                aria-label={`Browse tracks and quality for ${subscription.name}`}
+                className="text-foreground-500 hover:bg-default/40 hover:text-primary focus-visible:ring-focus inline-flex h-8 min-w-8 items-center justify-center rounded-lg px-2 transition-colors focus-visible:ring-2 focus-visible:outline-none"
+              >
+                <Music2Icon className="h-4 w-4" />
+              </Link>
               <Button
                 variant="light"
                 size="sm"
                 isIconOnly
+                aria-label={`Sync ${subscription.name}`}
                 className="text-foreground-500 hover:text-primary"
                 onPress={() => onSync(subscription.id)}
               >
@@ -124,6 +184,7 @@ export function SubscriptionsTable({
                 variant="light"
                 size="sm"
                 isIconOnly
+                aria-label={`Delete ${subscription.name}`}
                 className="text-foreground-500 hover:text-danger"
                 onPress={() => onDelete(subscription.id)}
               >
@@ -155,9 +216,11 @@ export function SubscriptionsTable({
       <TableBody
         items={subscriptions}
         loadingState={isLoading ? "loading" : "idle"}
-        loadingContent=<span className="text-foreground-400 text-small font-mono">
-          Loading...
-        </span>
+        loadingContent={
+          <span className="text-foreground-400 text-small font-mono">
+            Loading...
+          </span>
+        }
         emptyContent={
           <EmptyState icon={InboxIcon} title="No playlists registered" />
         }

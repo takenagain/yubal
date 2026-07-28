@@ -1,100 +1,10 @@
-import type { Job } from "@/api/jobs";
 import type { LogEntry } from "@/api/logs";
-import { isFinished, isRunning } from "@/lib/job-status";
-
-export const BATCH_GAP_MILLISECONDS = 30_000;
-
-export interface BatchSummary {
-  batch: Job[];
-  total: number;
-  completed: number;
-  active: number;
-  pending: number;
-  failed: number;
-  cancelled: number;
-  capped: number;
-  processed: number;
-  overallProgress: number;
-  currentJob: Job | undefined;
-  nextJobs: Job[];
-}
 
 export interface CurrentActivity {
   phase: LogEntry["phase"];
   currentItem: string;
   current: number | null;
   total: number | null;
-}
-
-export function toFifoOrder<T>(newestFirst: readonly T[]): T[] {
-  return [...newestFirst].reverse();
-}
-
-function createdAtMilliseconds(job: Job): number | null {
-  if (!job.created_at) return null;
-  const value = Date.parse(job.created_at);
-  return Number.isFinite(value) ? value : null;
-}
-
-export function selectCurrentBatch(fifoJobs: readonly Job[]): Job[] {
-  if (fifoJobs.length === 0) return [];
-
-  const firstNonterminal = fifoJobs.findIndex((job) => !isFinished(job.status));
-  const anchor =
-    firstNonterminal === -1 ? fifoJobs.length - 1 : firstNonterminal;
-  let start = anchor;
-
-  while (start > 0) {
-    const newer = createdAtMilliseconds(fifoJobs[start]!);
-    const older = createdAtMilliseconds(fifoJobs[start - 1]!);
-    if (
-      newer === null ||
-      older === null ||
-      newer - older > BATCH_GAP_MILLISECONDS
-    ) {
-      break;
-    }
-    start -= 1;
-  }
-
-  return fifoJobs.slice(start);
-}
-
-function boundedProgress(job: Job): number {
-  if (isFinished(job.status)) return 100;
-  const progress = Number.isFinite(job.progress) ? job.progress : 0;
-  return Math.max(0, Math.min(progress, 100));
-}
-
-export function summarizeBatch(fifoJobs: readonly Job[]): BatchSummary {
-  const batch = selectCurrentBatch(fifoJobs);
-  const total = batch.length;
-  const completed = batch.filter((job) => job.status === "completed").length;
-  const active = batch.filter((job) => isRunning(job.status)).length;
-  const pending = batch.filter((job) => job.status === "pending").length;
-  const failed = batch.filter((job) => job.status === "failed").length;
-  const cancelled = batch.filter((job) => job.status === "cancelled").length;
-  const capped = batch.filter((job) => job.max_items !== null).length;
-  const processed = completed + failed + cancelled;
-  const overallProgress =
-    total === 0
-      ? 0
-      : batch.reduce((sum, job) => sum + boundedProgress(job), 0) / total;
-
-  return {
-    batch,
-    total,
-    completed,
-    active,
-    pending,
-    failed,
-    cancelled,
-    capped,
-    processed,
-    overallProgress,
-    currentJob: batch.find((job) => isRunning(job.status)),
-    nextJobs: batch.filter((job) => job.status === "pending").slice(0, 3),
-  };
 }
 
 export function sessionLogs(entries: readonly LogEntry[]): LogEntry[] {
@@ -149,4 +59,45 @@ export function selectActivityEntries(
       STRUCTURED_ACTIVITY_TYPES.has(entry.entry_type) ||
       ACTIVITY_ERROR_LEVELS.has(entry.level.toUpperCase()),
   );
+}
+
+function diagnosticCategory(entry: LogEntry): string | null {
+  const level = entry.level.toUpperCase();
+  if (level === "WARNING") return "Backup warning";
+  if (level === "ERROR") return "Backup error";
+  if (level === "CRITICAL") return "Critical backup error";
+  if (entry.status === "failed") return "Backup item failed";
+  return null;
+}
+
+export function sanitizeActivityEntry(entry: LogEntry): LogEntry {
+  const category = diagnosticCategory(entry);
+  if (category !== null) {
+    return {
+      ...entry,
+      entry_type: "default",
+      level: ACTIVITY_ERROR_LEVELS.has(entry.level.toUpperCase())
+        ? entry.level
+        : "ERROR",
+      message: category,
+      phase: null,
+      phase_num: null,
+      event_type: null,
+      current: null,
+      total: null,
+      status: null,
+      stats: null,
+      file_path: null,
+      file_type: null,
+      track_title: null,
+      track_artist: null,
+      header: null,
+    };
+  }
+
+  return {
+    ...entry,
+    message: entry.entry_type === "file" ? "File updated" : entry.message,
+    file_path: null,
+  };
 }

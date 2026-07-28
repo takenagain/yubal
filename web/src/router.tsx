@@ -4,7 +4,10 @@ import { Footer } from "@/components/layout/footer";
 import { Header } from "@/components/layout/header";
 import { basePath } from "@/lib/base-path";
 import { JobsPage } from "@/pages/jobs";
+import { PlaylistPage } from "@/pages/playlist";
+import { StatusPage } from "@/pages/status";
 import { SubscriptionsPage } from "@/pages/subscriptions";
+import { appRoutePaths } from "@/route-paths";
 import { HeroUIProvider, ToastProvider } from "@heroui/react";
 import {
   createRootRoute,
@@ -53,17 +56,39 @@ const rootRoute = createRootRoute({
 
 const jobsRoute = createRoute({
   getParentRoute: () => rootRoute,
-  path: "/",
+  path: appRoutePaths.downloads,
   component: JobsPage,
 });
 
 const subscriptionsRoute = createRoute({
   getParentRoute: () => rootRoute,
-  path: "/playlists",
+  path: appRoutePaths.playlists,
   component: SubscriptionsPage,
 });
 
-const routeTree = rootRoute.addChildren([jobsRoute, subscriptionsRoute]);
+function PlaylistDetailRoute() {
+  const { subscriptionId } = playlistDetailRoute.useParams();
+  return <PlaylistPage key={subscriptionId} subscriptionId={subscriptionId} />;
+}
+
+const playlistDetailRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: appRoutePaths.playlistDetail,
+  component: PlaylistDetailRoute,
+});
+
+const statusRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: appRoutePaths.status,
+  component: StatusPage,
+});
+
+const routeTree = rootRoute.addChildren([
+  jobsRoute,
+  subscriptionsRoute,
+  playlistDetailRoute,
+  statusRoute,
+]);
 
 export const router = createRouter({ routeTree, basepath: basePath || "/" });
 

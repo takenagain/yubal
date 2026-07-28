@@ -9,13 +9,19 @@ import {
   type SchedulerStatus,
   type Subscription,
 } from "@/api/subscriptions";
+import { subscriptionListRefreshKey } from "@/features/library/library-model";
+import { LatestRequestGate } from "@/features/library/request-gate";
+import { useJobs } from "@/features/jobs/jobs-context";
 import { showErrorToast, showSuccessToast } from "@/lib/toast";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+
+export const SUBSCRIPTION_POLL_INTERVAL_MS = 15_000;
 
 export interface UseSubscriptionsResult {
   subscriptions: Subscription[];
   schedulerStatus: SchedulerStatus | null;
   isLoading: boolean;
+  error: string | null;
   addSubscription: (url: string, maxItems?: number) => Promise<boolean>;
   updateSubscription: (
     id: string,
@@ -27,14 +33,34 @@ export interface UseSubscriptionsResult {
 }
 
 export function useSubscriptions(): UseSubscriptionsResult {
+  const { jobs } = useJobs();
   const [subscriptions, setSubscriptions] = useState<Subscription[]>([]);
   const [schedulerStatus, setSchedulerStatus] =
     useState<SchedulerStatus | null>(null);
   const [isLoading, setIsLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [pollVersion, setPollVersion] = useState(0);
+  const requests = useRef(new LatestRequestGate());
+  const jobsRefreshKey = useMemo(
+    () => subscriptionListRefreshKey(jobs),
+    [jobs],
+  );
 
   const fetchSubscriptions = useCallback(async () => {
-    const data = await listSubscriptions();
-    setSubscriptions(data);
+    const request = requests.current.begin();
+    try {
+      const data = await listSubscriptions(request.signal);
+      if (!request.isCurrent()) return;
+      setSubscriptions(data);
+      setError(null);
+    } catch (reason) {
+      if (!request.isCurrent()) return;
+      setError(
+        reason instanceof Error ? reason.message : "Could not load playlists",
+      );
+    } finally {
+      if (request.isCurrent()) setIsLoading(false);
+    }
   }, []);
 
   const addSubscription = useCallback(
@@ -53,7 +79,7 @@ export function useSubscriptions(): UseSubscriptionsResult {
   const updateSubscription = useCallback(
     async (id: string, updates: { enabled?: boolean }) => {
       const result = await updateSubscriptionApi(id, updates);
-      if (result === null) {
+      if (!result) {
         showErrorToast("Update failed", "Could not update subscription");
         return;
       }
@@ -100,31 +126,36 @@ export function useSubscriptions(): UseSubscriptionsResult {
   useEffect(() => {
     let mounted = true;
 
-    async function init() {
-      try {
-        const [subscriptionsData, statusData] = await Promise.all([
-          listSubscriptions(),
-          getStatus(),
-        ]);
-        if (mounted) {
-          setSubscriptions(subscriptionsData);
-          setSchedulerStatus(statusData);
-        }
-      } finally {
-        if (mounted) setIsLoading(false);
-      }
-    }
-
-    init();
+    void getStatus().then((status) => {
+      if (mounted) setSchedulerStatus(status);
+    });
     return () => {
       mounted = false;
     };
+  }, []);
+
+  useEffect(() => {
+    const interval = window.setInterval(
+      () => setPollVersion((value) => value + 1),
+      SUBSCRIPTION_POLL_INTERVAL_MS,
+    );
+    return () => window.clearInterval(interval);
+  }, []);
+
+  useEffect(() => {
+    void fetchSubscriptions();
+  }, [fetchSubscriptions, jobsRefreshKey, pollVersion]);
+
+  useEffect(() => {
+    const gate = requests.current;
+    return () => gate.cancel();
   }, []);
 
   return {
     subscriptions,
     schedulerStatus,
     isLoading,
+    error,
     addSubscription,
     updateSubscription,
     deleteSubscription,

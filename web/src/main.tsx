@@ -3,6 +3,7 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { ErrorBoundary } from "./components/common/error-boundary";
 import { JobsProvider } from "./features/jobs/jobs-context";
+import { LogsProvider } from "./features/logs/logs-context";
 import { ThemeProvider } from "./hooks/use-theme";
 import "./index.css";
 import { router } from "./router";
@@ -12,9 +13,11 @@ createRoot(document.getElementById("root")!).render(
     <ErrorBoundary>
       <ThemeProvider>
         <JobsProvider>
-          <main className="text-foreground">
-            <RouterProvider router={router} />
-          </main>
+          <LogsProvider>
+            <main className="text-foreground">
+              <RouterProvider router={router} />
+            </main>
+          </LogsProvider>
         </JobsProvider>
       </ThemeProvider>
     </ErrorBoundary>

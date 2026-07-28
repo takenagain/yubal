@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import type { components } from "./schema";
 
 type IsRequired<T, Key extends keyof T> =
-  {} extends Pick<T, Key> ? false : true;
+  Record<never, never> extends Pick<T, Key> ? false : true;
 
 test("CreateJobRequest accepts its required URL without defaulted fields", () => {
   const request: components["schemas"]["CreateJobRequest"] = {

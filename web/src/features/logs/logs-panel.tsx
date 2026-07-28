@@ -8,7 +8,7 @@ import { ChevronDownIcon, CloudOffIcon, TerminalIcon } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useRef } from "react";
 import { LogLine } from "./log-line";
-import { useLogs } from "./use-logs";
+import { useLogsContext } from "./logs-context";
 
 type Props = {
   jobs?: Job[];
@@ -16,7 +16,7 @@ type Props = {
 
 export function LogsPanel({ jobs = [] }: Props) {
   const containerRef = useRef<HTMLDivElement>(null);
-  const { lines, isOffline } = useLogs();
+  const { lines, isOffline } = useLogsContext();
   const [isExpanded, setIsExpanded] = useLocalStorage(
     "yubal-logs-expanded",
     false,
