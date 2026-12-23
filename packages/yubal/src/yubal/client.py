@@ -54,7 +54,9 @@ class _PacedSession(requests.Session):
         self._backoff_max = max(self._backoff_base, config.retry_backoff_max_seconds)
         self._request_lock = threading.Lock()
 
-    def request(self, method: str, url: str, **kwargs: Any) -> requests.Response:
+    def request(
+        self, method: str, url: str, *args: Any, **kwargs: Any
+    ) -> requests.Response:
         # YTMusicClient only performs reads. Serializing them here prevents two
         # callers from bypassing the configured inter-request delay.
         with self._request_lock:
@@ -64,7 +66,7 @@ class _PacedSession(requests.Session):
 
                 kwargs.setdefault("timeout", self._request_timeout)
                 try:
-                    response = super().request(method, url, **kwargs)
+                    response = super().request(method, url, *args, **kwargs)
                 except requests.RequestException as error:
                     if attempt >= self._max_retries:
                         raise
@@ -124,9 +126,7 @@ class YTMusicProtocol(Protocol):
     Implement this protocol to create mock clients for testing.
     """
 
-    def get_playlist(
-        self, playlist_id: str, limit: int | None = None
-    ) -> Playlist:
+    def get_playlist(self, playlist_id: str, limit: int | None = None) -> Playlist:
         """Fetch a playlist by ID."""
         ...
 
@@ -205,9 +205,7 @@ class YTMusicClient:
         logger.info("No cookies configured for ytmusicapi requests")
         return YTMusic(requests_session=session)
 
-    def get_playlist(
-        self, playlist_id: str, limit: int | None = None
-    ) -> Playlist:
+    def get_playlist(self, playlist_id: str, limit: int | None = None) -> Playlist:
         """Fetch a playlist by ID.
 
         Args:

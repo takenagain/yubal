@@ -271,9 +271,7 @@ class MockYTMusicClient:
         self.search_songs_calls: list[str] = []
         self.get_upload_year_calls: list[str] = []
 
-    def get_playlist(
-        self, playlist_id: str, limit: int | None = None
-    ) -> Playlist:
+    def get_playlist(self, playlist_id: str, limit: int | None = None) -> Playlist:
         """Mock get_playlist."""
         self.get_playlist_calls.append(playlist_id)
         self.get_playlist_limits.append(limit)
